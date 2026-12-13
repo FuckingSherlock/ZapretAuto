@@ -1,0 +1,811 @@
+diff --git a/nfq2/desync.c b/nfq2/desync.c
+index 1643b8d..4e1d502 100644
+--- a/nfq2/desync.c
++++ b/nfq2/desync.c
+@@ -11,6 +11,7 @@
+ #include "ipset.h"
+ #include "conntrack.h"
+ #include "lua.h"
++#include "flow_pid.h"
+ 
+ #define PKTDATA_MAXDUMP 32
+ #define IP_MAXDUMP 80
+@@ -930,6 +931,8 @@ static uint8_t desync(
+ 		ctx->dis = dis;
+ 		ctx->cancel = false;
+ 		ctx->incoming = bIncoming;
++		// per-packet pid по 5-tuple текущего пакета через FLOW layer (0 = неизвестен / не Windows)
++		ctx->pid = flow_pid_get_by_dissect(dis);
+ 
+ 		b_cutoff_all = b_unwanted_payload = true;
+ 		ctx->func_n = 1;
+@@ -985,6 +988,8 @@ static uint8_t desync(
+ 			lua_pushf_str(params.L, "ifin", (ifin && *ifin) ? ifin : NULL);
+ 			lua_pushf_str(params.L, "ifout", (ifout && *ifout) ? ifout : NULL);
+ 			lua_pushf_lint(params.L, "fwmark", fwmark);
++			// pid процесса текущего пакета (0 = неизвестен). контракт для нашего lua: desync.pid + ORCH_PID_RULES
++			lua_pushf_lint(params.L, "pid", (int64_t)ctx->pid);
+ 			lua_pushf_table(params.L, "target");
+ 			lua_getfield(params.L,-1,"target");
+ 			if (sdport) lua_pushf_int(params.L, "port",sdport);
+@@ -1215,6 +1220,7 @@ struct play_state
+ 	t_l7payload l7payload;
+ 	const char *ssid;
+ 	uint32_t fwmark;
++	uint32_t pid; // pid процесса текущего пакета (FLOW layer), 0 = неизвестен
+ 	bool bReverse, bReverseFixed;
+ };
+ static bool play_prolog(
+@@ -1240,6 +1246,8 @@ static bool play_prolog(
+ 	ps->l7payload = dis->len_payload ? L7P_UNKNOWN : L7P_EMPTY;
+ 	ps->ssid = NULL;
+ 	ps->fwmark = fwmark;
++	// pid процесса текущего пакета (0 = flow не найден / не-Windows / WINWS2_NO_FLOW_PID)
++	ps->pid = flow_pid_get_by_dissect(dis);
+ 
+ 	const char *ifname;
+ 
+@@ -1454,8 +1462,14 @@ static bool dp_rediscovery(struct play_state *ps)
+ 		char s1[48], s2[48];
+ 		ntop46_port((struct sockaddr *)&ps->src, s1, sizeof(s1));
+ 		ntop46_port((struct sockaddr *)&ps->dst, s2, sizeof(s2));
+-		DLOG("dpi desync src=%s dst=%s track_direction=%s fixed_direction=%s connection_proto=%s payload_type=%s\n",
+-			s1, s2, ps->bReverse ? "in" : "out", ps->bReverseFixed ? "in" : "out", l7proto_str(ps->l7proto), l7payload_str(ps->l7payload));
++		// хвост " pid=<N>" — только когда pid известен; при pid=0 строка побайтно как в поставочном движке
++		if (ps->pid)
++			DLOG("dpi desync src=%s dst=%s track_direction=%s fixed_direction=%s connection_proto=%s payload_type=%s pid=%u\n",
++				s1, s2, ps->bReverse ? "in" : "out", ps->bReverseFixed ? "in" : "out", l7proto_str(ps->l7proto), l7payload_str(ps->l7payload),
++				ps->pid);
++		else
++			DLOG("dpi desync src=%s dst=%s track_direction=%s fixed_direction=%s connection_proto=%s payload_type=%s\n",
++				s1, s2, ps->bReverse ? "in" : "out", ps->bReverseFixed ? "in" : "out", l7proto_str(ps->l7proto), l7payload_str(ps->l7payload));
+ 	}
+ 
+ 	return true;
+diff --git a/nfq2/flow_pid.c b/nfq2/flow_pid.c
+new file mode 100644
+index 0000000..c1e7bc5
+--- /dev/null
++++ b/nfq2/flow_pid.c
+@@ -0,0 +1,534 @@
++/*
++ * flow_pid.c — per-packet PID через второй WinDivert handle на WINDIVERT_LAYER_FLOW.
++ *
++ * Устройство:
++ *   - flow_pid_start() открывает WinDivertOpen("true", WINDIVERT_LAYER_FLOW, 0, RECV_ONLY)
++ *     и поднимает поток, читающий события. Для FLOW layer пакетный буфер не нужен:
++ *     WinDivertRecv(h, NULL, 0, &len, &addr) — только WINDIVERT_ADDRESS (manual.md:396).
++ *   - WINDIVERT_EVENT_FLOW_ESTABLISHED -> map[5-tuple] = Flow.ProcessId (перезапись),
++ *     WINDIVERT_EVENT_FLOW_DELETED     -> удаление из map (борьба с переиспользованием
++ *     pid после смерти процесса — race описан в manual.md:1233).
++ *   - Запрос — из основного потока по 5-tuple пакета (flow_pid_get_by_dissect).
++ *     Map защищён CRITICAL_SECTION: писатель — поток FLOW, читатель — main thread.
++ *
++ * Ключ: адреса всегда 16 байт (IPv4 приводится к IPv4-mapped ::ffff:a.b.c.d — ровно так
++ * WinDivert отдаёт IPv4 в WINDIVERT_DATA_FLOW, см. manual.md:293), порты host byte order.
++ * Порядок endpoint'ов в ключе канонический (лексикографически меньший первым), поэтому
++ * направление пакета (in/out) не влияет на поиск.
++ *
++ * Страховка от byte order портов в FLOW layer: мануал это место не фиксирует, поэтому
++ * по каждому flow-читу в map кладутся ОБА варианта ключа (как получен и с byte-swapped
++ * портами), при поиске проверяются оба, при FLOW_DELETE стираются оба. Лишний hash lookup
++ * на пакет — незначительный.
++ *
++ * Поток завершается по flow_quit + WinDivertClose(handle) — close прерывает
++ * блокирующий WinDivertRecv в потоке.
++ *
++ * Имя процесса (flow_proc_name): pid -> basename exe в нижнем регистре, через
++ * OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + QueryFullProcessImageNameW. Это syscall,
++ * поэтому на каждый пакет его делать нельзя — результат кэшируется LRU/TTL: ключ pid, TTL 30 c,
++ * отрицательный ответ — 5 c, ёмкость 256 записей. Запись уходит из кэша по FLOW_DELETE своего pid
++ * (pid мог быть переиспользован другим процессом) и по TTL. Отказ открытия (права) отдаёт nil и
++ * логируется один раз на pid.
++ *
++ * На не-Windows платформах весь файл — заглушки (start=false, get=0, proc_name=false).
++ */
++#include <string.h>
++#include <stdlib.h>
++
++#include "flow_pid.h"
++
++#if defined(__CYGWIN__) || defined(_WIN32)
++
++#include "params.h"    /* DLOG, DLOG_ERR, DLOG_CONDUP */
++#include "nfqws.h"     /* bQuit */
++#include "conntrack.h" /* uthash (HASH_BER) */
++
++/* канонический ключ 5-tuple: 16-байтные адреса + порты host order + proto */
++typedef struct
++{
++	uint8_t addr1[16];
++	uint8_t addr2[16];
++	uint16_t port1;
++	uint16_t port2;
++	uint8_t proto;
++	uint8_t pad;
++} t_flow_key;
++
++typedef struct
++{
++	t_flow_key key;
++	uint32_t pid;
++	UT_hash_handle hh;
++} t_flow_pid;
++
++static t_flow_pid *flow_map = NULL;
++static CRITICAL_SECTION flow_cs;
++static bool flow_cs_ready = false;
++static HANDLE h_flow = NULL;
++static HANDLE h_thread = NULL;
++static volatile bool flow_quit = false;
++static bool flow_started = false;
++
++/* ---------------------------------------------------------------------------
++ * кэш pid -> basename exe (для orch_proc_name)
++ *
++ * OpenProcess + QueryFullProcessImageNameW — syscall; на каждый пакет это недопустимо.
++ * Кэш: uthash по pid + LRU по времени последнего использования + TTL.
++ * Отрицательный ответ тоже кэшируется (короткий TTL): иначе недоступный процесс дёргал бы
++ * syscall и лог на каждый пакет.
++ * ------------------------------------------------------------------------- */
++#define FLOW_NAME_CACHE_MAX 256
++#define FLOW_NAME_TTL_MS 30000u /* положительный ответ: pid -> имя */
++#define FLOW_NAME_NEG_TTL_MS 5000u /* отрицательный ответ (не открылся / нет имени) */
++
++typedef struct
++{
++	uint32_t pid;
++	char *name; /* NULL = отрицательный ответ */
++	uint64_t ts; /* GetTickCount64 последнего использования (LRU) */
++	bool logged; /* отказ уже напечатан в лог (без спама на pid) */
++	UT_hash_handle hh;
++} t_proc_name;
++
++static t_proc_name *name_map = NULL;
++
++static void name_map_free_locked(t_proc_name *e)
++{
++	HASH_DEL(name_map, e);
++	if (e->name) free(e->name);
++	free(e);
++}
++
++/* ASCII-lower без зависимости от locale (lua-правила сравнивают имена в нижнем регистре) */
++static void flow_ascii_lower(char *s)
++{
++	for (; *s; s++)
++		if (*s >= 'A' && *s <= 'Z') *s = (char)(*s - 'A' + 'a');
++}
++
++/* Syscall: basename exe в нижнем регистре (malloc) или NULL, если имени нет. */
++static char *flow_query_proc_name(uint32_t pid)
++{
++	WCHAR wpath[1024];
++	DWORD wlen = (DWORD)(sizeof(wpath) / sizeof(wpath[0]));
++	DWORD i;
++	HANDLE h;
++	char *name;
++	int n;
++
++	if (pid <= 4) return NULL; /* 0 = idle, 4 = System: открыть нельзя, имени нет */
++	h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++	if (!h) return NULL;
++	if (!QueryFullProcessImageNameW(h, 0, wpath, &wlen))
++	{
++		CloseHandle(h);
++		return NULL;
++	}
++	CloseHandle(h);
++	if (!wlen) return NULL;
++	/* basename: от последнего разделителя пути (L'\\' или L'/') до конца */
++	i = wlen;
++	while (i > 0 && wpath[i - 1] != L'\\' && wpath[i - 1] != L'/') i--;
++	n = WideCharToMultiByte(CP_UTF8, 0, wpath + i, (int)(wlen - i), NULL, 0, NULL, NULL);
++	if (n <= 0) return NULL;
++	name = (char *)malloc((size_t)n + 1);
++	if (!name) return NULL;
++	n = WideCharToMultiByte(CP_UTF8, 0, wpath + i, (int)(wlen - i), name, n, NULL, NULL);
++	if (n <= 0)
++	{
++		free(name);
++		return NULL;
++	}
++	name[n] = 0;
++	flow_ascii_lower(name);
++	return name;
++}
++
++/* имя процесса по pid под замком. Возвращённый указатель принадлежит кэшу (до Leave). */
++static const char *name_map_get_locked(uint32_t pid)
++{
++	t_proc_name *e;
++	uint64_t now = GetTickCount64();
++	uint32_t ttl;
++	char *name;
++
++	HASH_FIND(hh, name_map, &pid, sizeof(pid), e);
++	if (e)
++	{
++		ttl = e->name ? FLOW_NAME_TTL_MS : FLOW_NAME_NEG_TTL_MS;
++		if (now - e->ts > ttl)
++		{
++			name_map_free_locked(e);
++			e = NULL;
++		}
++		else
++		{
++			e->ts = now; /* LRU: отметка использования */
++			return e->name;
++		}
++	}
++
++	name = flow_query_proc_name(pid);
++
++	if (HASH_COUNT(name_map) >= FLOW_NAME_CACHE_MAX)
++	{
++		/* кэш полон: выбрасываем самую давно использованную запись */
++		t_proc_name *it, *tmp, *oldest = NULL;
++		HASH_ITER(hh, name_map, it, tmp)
++		{
++			if (!oldest || it->ts < oldest->ts) oldest = it;
++		}
++		if (oldest) name_map_free_locked(oldest);
++	}
++
++	e = (t_proc_name *)malloc(sizeof(*e));
++	if (!e)
++	{
++		if (name) free(name);
++		return NULL;
++	}
++	memset(e, 0, sizeof(*e));
++	e->pid = pid;
++	e->name = name;
++	e->ts = now;
++	HASH_ADD(hh, name_map, pid, sizeof(e->pid), e);
++
++	if (!name)
++	{
++		/* один раз на pid: OpenProcess может не открыть чужой процесс (права), не спамим */
++		if (!e->logged)
++		{
++			e->logged = true;
++			DLOG_CONDUP("flow_pid: no process name for pid %u (not openable or system)\n", pid);
++		}
++		return NULL;
++	}
++	return e->name;
++}
++
++/* FLOW_DELETE: pid для этого flow умер — сбрасываем кэш имени этого pid. */
++static void name_map_erase_pid_locked(uint32_t pid)
++{
++	t_proc_name *e;
++	HASH_FIND(hh, name_map, &pid, sizeof(pid), e);
++	if (e) name_map_free_locked(e);
++}
++
++static void name_map_clear_locked(void)
++{
++	t_proc_name *e, *tmp;
++	HASH_ITER(hh, name_map, e, tmp)
++	{
++		HASH_DEL(name_map, e);
++		if (e->name) free(e->name);
++		free(e);
++	}
++}
++
++/* endpoint = (addr16, port). канонический порядок: меньший endpoint первым */
++static int flow_ep_cmp(const uint8_t *a, uint16_t pa, const uint8_t *b, uint16_t pb)
++{
++	int c = memcmp(a, b, 16);
++	if (c) return c;
++	return pa < pb ? -1 : (pa > pb ? 1 : 0);
++}
++
++static void flow_key_make(t_flow_key *k, const uint8_t *a1, uint16_t p1, const uint8_t *a2, uint16_t p2, uint8_t proto)
++{
++	memset(k, 0, sizeof(*k));
++	if (flow_ep_cmp(a1, p1, a2, p2) <= 0)
++	{
++		memcpy(k->addr1, a1, 16); k->port1 = p1;
++		memcpy(k->addr2, a2, 16); k->port2 = p2;
++	}
++	else
++	{
++		memcpy(k->addr1, a2, 16); k->port1 = p2;
++		memcpy(k->addr2, a1, 16); k->port2 = p1;
++	}
++	k->proto = proto;
++}
++
++/* IPv4 (4 байта, network order) -> IPv4-mapped IPv6 (16 байт), как в WINDIVERT_DATA_FLOW */
++static void flow_norm_addr(uint8_t out16[16], const uint8_t *addr, size_t addr_len)
++{
++	memset(out16, 0, 16);
++	if (addr_len == 4)
++	{
++		out16[10] = 0xFF;
++		out16[11] = 0xFF;
++		memcpy(out16 + 12, addr, 4);
++	}
++	else
++		memcpy(out16, addr, 16);
++}
++
++static uint16_t flow_bswap16(uint16_t p)
++{
++	return (uint16_t)((p >> 8) | (p << 8));
++}
++
++/* ключ + вариант с byte-swapped портами (страховка от byte order в FLOW layer) */
++static void flow_key_variants(const t_flow_key *k, t_flow_key *k_swapped)
++{
++	*k_swapped = *k;
++	k_swapped->port1 = flow_bswap16(k->port1);
++	k_swapped->port2 = flow_bswap16(k->port2);
++}
++
++static void flow_map_erase_locked(const t_flow_key *key)
++{
++	t_flow_pid *e;
++	HASH_FIND(hh, flow_map, key, sizeof(*key), e);
++	if (e)
++	{
++		HASH_DEL(flow_map, e);
++		free(e);
++	}
++}
++
++static void flow_map_set_locked(const t_flow_key *key, uint32_t pid)
++{
++	t_flow_pid *e;
++	HASH_FIND(hh, flow_map, key, sizeof(*key), e);
++	if (!e)
++	{
++		e = (t_flow_pid *)malloc(sizeof(*e));
++		if (!e) return;
++		memcpy(&e->key, key, sizeof(*key));
++		e->pid = pid;
++		HASH_ADD(hh, flow_map, key, sizeof(*key), e);
++	}
++	else
++		e->pid = pid;
++}
++
++/* обработка события FLOW layer (вызывается из потока-читателя) */
++static void flow_event(const WINDIVERT_DATA_FLOW *f, bool established)
++{
++	t_flow_key k, ks;
++	uint8_t la[16], ra[16];
++	/* WinDivert отдаёт адреса 16-байтными (IPv4 как ::ffff:x), порты — как есть */
++	flow_norm_addr(la, (const uint8_t *)f->LocalAddr, 16);
++	flow_norm_addr(ra, (const uint8_t *)f->RemoteAddr, 16);
++	flow_key_make(&k, la, f->LocalPort, ra, f->RemotePort, f->Protocol);
++	flow_key_variants(&k, &ks);
++	EnterCriticalSection(&flow_cs);
++	if (established)
++	{
++		flow_map_set_locked(&k, f->ProcessId);
++		flow_map_set_locked(&ks, f->ProcessId);
++	}
++	else
++	{
++		flow_map_erase_locked(&k);
++		flow_map_erase_locked(&ks);
++		/* pid для этого flow умер: имя процесса в кэше могло устареть (pid переиспользуют) */
++		name_map_erase_pid_locked(f->ProcessId);
++	}
++	LeaveCriticalSection(&flow_cs);
++}
++
++static DWORD WINAPI flow_pid_thread_proc(LPVOID param)
++{
++	WINDIVERT_ADDRESS addr;
++	UINT recv_len;
++	(void)param;
++	while (!flow_quit)
++	{
++		memset(&addr, 0, sizeof(addr));
++		/* для слоёв без пакетов pPacket=NULL, packetLen=0 (manual.md:396) */
++		if (!WinDivertRecv(h_flow, NULL, 0, &recv_len, &addr))
++		{
++			DWORD err = GetLastError();
++			if (flow_quit || err == ERROR_INVALID_HANDLE || err == ERROR_OPERATION_ABORTED)
++				break;
++			DLOG_ERR("flow_pid: WinDivertRecv(FLOW) failed, win32 code %u\n", err);
++			Sleep(100);
++			continue;
++		}
++		if (addr.Event == WINDIVERT_EVENT_FLOW_ESTABLISHED)
++			flow_event(&addr.Flow, true);
++		else if (addr.Event == WINDIVERT_EVENT_FLOW_DELETED)
++			flow_event(&addr.Flow, false);
++	}
++	return 0;
++}
++
++bool flow_pid_start(void)
++{
++	if (flow_started) return true;
++	if (getenv("WINWS2_NO_FLOW_PID"))
++	{
++		DLOG_CONDUP("flow_pid: disabled by WINWS2_NO_FLOW_PID, desync.pid will be 0\n");
++		return false;
++	}
++	if (!flow_cs_ready)
++	{
++		InitializeCriticalSection(&flow_cs);
++		flow_cs_ready = true;
++	}
++	h_flow = WinDivertOpen("true", WINDIVERT_LAYER_FLOW, 0, WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY); // FLOW layer: SNIFF|RECV_ONLY обязательны (иначе 87)
++	if (!h_flow || h_flow == INVALID_HANDLE_VALUE)
++	{
++		DLOG_ERR("flow_pid: cannot open FLOW layer handle, win32 code %u. desync.pid will be 0\n", GetLastError());
++		h_flow = NULL;
++		return false;
++	}
++	flow_quit = false;
++	h_thread = CreateThread(NULL, 0, flow_pid_thread_proc, NULL, 0, NULL);
++	if (!h_thread)
++	{
++		DLOG_ERR("flow_pid: cannot start FLOW reader thread, win32 code %u\n", GetLastError());
++		WinDivertClose(h_flow);
++		h_flow = NULL;
++		return false;
++	}
++	flow_started = true;
++	DLOG_CONDUP("flow_pid: FLOW layer handle opened, 5-tuple -> pid map active\n");
++	return true;
++}
++
++void flow_pid_stop(void)
++{
++	if (!flow_started && !h_flow && !flow_cs_ready) return;
++	flow_quit = true;
++	if (h_flow)
++	{
++		/* close прерывает блокирующий WinDivertRecv в потоке */
++		WinDivertClose(h_flow);
++		h_flow = NULL;
++	}
++	if (h_thread)
++	{
++		if (WaitForSingleObject(h_thread, 5000) == WAIT_TIMEOUT)
++			DLOG_ERR("flow_pid: FLOW reader thread did not stop in 5s\n");
++		CloseHandle(h_thread);
++		h_thread = NULL;
++	}
++	if (flow_cs_ready)
++	{
++		EnterCriticalSection(&flow_cs);
++		{
++			t_flow_pid *e, *tmp;
++			HASH_ITER(hh, flow_map, e, tmp)
++			{
++				HASH_DEL(flow_map, e);
++				free(e);
++			}
++		}
++		name_map_clear_locked();
++		LeaveCriticalSection(&flow_cs);
++		DeleteCriticalSection(&flow_cs);
++		flow_cs_ready = false;
++	}
++	flow_started = false;
++}
++
++bool flow_pid_active(void)
++{
++	return flow_started;
++}
++
++static uint32_t flow_lookup_locked(const t_flow_key *k)
++{
++	t_flow_pid *e;
++	HASH_FIND(hh, flow_map, k, sizeof(*k), e);
++	return e ? e->pid : 0;
++}
++
++uint32_t flow_pid_get_by_tuple(const uint8_t *addr1, uint16_t port1, const uint8_t *addr2, uint16_t port2, size_t addr_len, uint8_t proto)
++{
++	if (!flow_started) return 0;
++	uint8_t a1[16], a2[16];
++	t_flow_key k, ks;
++	uint32_t pid;
++	if (addr_len != 4 && addr_len != 16) return 0;
++	flow_norm_addr(a1, addr1, addr_len);
++	flow_norm_addr(a2, addr2, addr_len);
++	flow_key_make(&k, a1, port1, a2, port2, proto);
++	flow_key_variants(&k, &ks);
++	EnterCriticalSection(&flow_cs);
++	pid = flow_lookup_locked(&k);
++	if (!pid)
++		pid = flow_lookup_locked(&ks);
++	LeaveCriticalSection(&flow_cs);
++	return pid;
++}
++
++uint32_t flow_pid_get_by_dissect(const struct dissect *dis)
++{
++	if (!flow_started || !dis) return 0;
++	const uint8_t *src, *dst;
++	size_t alen;
++	uint16_t sport = 0, dport = 0;
++	uint8_t proto;
++	if (dis->ip)
++	{
++		src = (const uint8_t *)&dis->ip->ip_src;
++		dst = (const uint8_t *)&dis->ip->ip_dst;
++		alen = 4;
++	}
++	else if (dis->ip6)
++	{
++		src = (const uint8_t *)&dis->ip6->ip6_src;
++		dst = (const uint8_t *)&dis->ip6->ip6_dst;
++		alen = 16;
++	}
++	else
++		return 0;
++	/* extract_ports возвращает порты уже в host byte order; для не-TCP/UDP — 0 */
++	extract_ports(dis->tcp, dis->udp, NULL, &sport, &dport);
++	proto = dis->proto;
++	if (!proto) return 0;
++	return flow_pid_get_by_tuple(src, sport, dst, dport, alen, proto);
++}
++
++bool flow_proc_name(uint32_t pid, char *out, size_t outlen)
++{
++	const char *name;
++	size_t n;
++
++	if (!out || outlen < 2) return false;
++	*out = 0;
++	/* WINWS2_NO_FLOW_PID / FLOW layer не открылся: builtin обязан отдавать nil */
++	if (!flow_started || !flow_cs_ready) return false;
++
++	EnterCriticalSection(&flow_cs);
++	name = name_map_get_locked(pid);
++	if (name)
++	{
++		n = strlen(name);
++		if (n > outlen - 1) n = outlen - 1;
++		memcpy(out, name, n);
++		out[n] = 0;
++	}
++	LeaveCriticalSection(&flow_cs);
++
++	return name != NULL;
++}
++
++#else /* !Windows — заглушки */
++
++bool flow_pid_start(void) { return false; }
++void flow_pid_stop(void) {}
++bool flow_pid_active(void) { return false; }
++uint32_t flow_pid_get_by_tuple(const uint8_t *addr1, uint16_t port1, const uint8_t *addr2, uint16_t port2, size_t addr_len, uint8_t proto)
++{
++	(void)addr1; (void)port1; (void)addr2; (void)port2; (void)addr_len; (void)proto;
++	return 0;
++}
++uint32_t flow_pid_get_by_dissect(const struct dissect *dis)
++{
++	(void)dis;
++	return 0;
++}
++bool flow_proc_name(uint32_t pid, char *out, size_t outlen)
++{
++	(void)pid;
++	if (out && outlen) *out = 0;
++	return false;
++}
++
++#endif
+diff --git a/nfq2/flow_pid.h b/nfq2/flow_pid.h
+new file mode 100644
+index 0000000..cbc4aaf
+--- /dev/null
++++ b/nfq2/flow_pid.h
+@@ -0,0 +1,67 @@
++#pragma once
++/*
++ * flow_pid.h — per-packet PID через второй WinDivert handle на WINDIVERT_LAYER_FLOW.
++ *
++ * Мотивация: на NETWORK layer поле processId недоступно (см. windivert.filter/manual.md:
++ * "this field is not supported by the WINDIVERT_LAYER_NETWORK* layers"), поэтому движок
++ * не знает, какому процессу принадлежит обрабатываемый пакет. На FLOW layer WinDivert
++ * отдаёт события WINDIVERT_EVENT_FLOW_ESTABLISHED / WINDIVERT_EVENT_FLOW_DELETED с
++ * 5-tuple (LocalAddr, LocalPort, RemoteAddr, RemotePort, Protocol) и ProcessId.
++ *
++ * Здесь эти события складываются в map 5-tuple -> pid (с очисткой по FLOW_DELETE),
++ * а lookup отдаёт pid по 5-tuple текущего пакета. На не-Windows платформах
++ * все функции — заглушки (start=false, get=0).
++ *
++ * Contract для lua (см. docs/engine-patch.md в оркестраторе):
++ *   desync.pid            — pid текущего пакета в аргумент-таблице lua desync-функций (0 = неизвестен)
++ *   orch_flow_pid(a1,p1,a2,p2,proto) — глобальный builtin, pid по произвольному 5-tuple или nil
++ *   orch_proc_name(pid)   — глобальный builtin, basename exe в нижнем регистре ("chrome.exe") или nil
++ */
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++#include "darkmagic.h" /* struct dissect */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Windows: открыть FLOW handle и запустить поток-читатель. false = не удалось (pid будут 0).
++ * Выключается переменной окружения WINWS2_NO_FLOW_PID. */
++bool flow_pid_start(void);
++/* Остановить поток, закрыть handle, очистить map. */
++void flow_pid_stop(void);
++/* true, если FLOW handle открыт и map обслуживается. */
++bool flow_pid_active(void);
++
++/*
++ * pid по 5-tuple. Адреса в network byte order, addr_len = 4 (IPv4) или 16 (IPv6);
++ * порты в host byte order; proto = IPPROTO_TCP/UDP/... Возвращает 0, если flow не найден.
++ * Канонализация порядка endpoint'ов внутри — направление пакета не важно.
++ */
++uint32_t flow_pid_get_by_tuple(const uint8_t *addr1, uint16_t port1, const uint8_t *addr2, uint16_t port2, size_t addr_len, uint8_t proto);
++
++/* pid по диссекту пакета (текущий пакет в network layer). 0 = не найден / не-Windows. */
++uint32_t flow_pid_get_by_dissect(const struct dissect *dis);
++
++/* Размер буфера для flow_proc_name, включая завершающий ноль. */
++#define FLOW_PROC_NAME_MAX 128
++
++/*
++ * basename exe в нижнем регистре по pid ("chrome.exe") в out (не более outlen-1 символов + 0).
++ *
++ * Отдаёт false (и пустую строку), если имени нет: pid 0/4 и прочие системные процессы, процесс
++ * не открылся по правам (OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) не удался), не-Windows,
++ * WINWS2_NO_FLOW_PID=1, FLOW layer не активен.
++ *
++ * Внутри — LRU/TTL-кэш pid -> имя: OpenProcess + QueryFullProcessImageNameW вызываются не на
++ * каждый пакет, а один раз на pid (TTL 30 c, отрицательный ответ — 5 c). Кэш инвалидируется по
++ * FLOW_DELETE этого pid (pid мог быть переиспользован) и по TTL. Отказ открытия логируется один
++ * раз на pid (без спама).
++ */
++bool flow_proc_name(uint32_t pid, char *out, size_t outlen);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/nfq2/lua.c b/nfq2/lua.c
+index a860bab..7b06433 100644
+--- a/nfq2/lua.c
++++ b/nfq2/lua.c
+@@ -44,6 +44,7 @@ typedef struct _SOCKET_ADDRESS {
+ #include "helpers.h"
+ #include "nfqws.h"
+ #include "conntrack.h"
++#include "flow_pid.h"
+ #include "crypto/sha.h"
+ #include "crypto/aes-gcm.h"
+ #include "crypto/aes-ctr.h"
+@@ -781,6 +782,65 @@ static int luacall_getpid(lua_State *L)
+ 	lua_pushinteger(L, getpid());
+ 	return 1;
+ }
++static int luacall_orch_flow_pid(lua_State *L)
++{
++	// orch_flow_pid(local_ip, local_port, remote_ip, remote_port, proto) -> pid | nil
++	// адреса строками ("1.2.3.4" или "2001:db8::1"), порты числами (host order), proto числом (6=tcp, 17=udp)
++	// pid процесса по произвольному 5-tuple через FLOW layer map (только Windows, иначе nil)
++	lua_check_argc(L,"orch_flow_pid", 5);
++
++	LUA_STACK_GUARD_ENTER(L)
++
++	const char *s1 = lua_reqstring(L, 1);
++	const char *s2 = lua_reqstring(L, 3);
++	uint16_t p1, p2;
++	uint8_t proto;
++	uint8_t b1[16], b2[16];
++	size_t l1 = 0, l2 = 0;
++	struct in_addr a4;
++	uint32_t pid;
++
++	if (!lua_isnumber(L, 2) || !lua_isnumber(L, 4) || !lua_isnumber(L, 5))
++	{
++		lua_pushnil(L);
++		LUA_STACK_GUARD_RETURN(L, 1)
++	}
++	p1 = (uint16_t)lua_tointeger(L, 2);
++	p2 = (uint16_t)lua_tointeger(L, 4);
++	proto = (uint8_t)lua_tointeger(L, 5);
++
++	if (inet_pton(AF_INET, s1, &a4) == 1) { memcpy(b1, &a4, 4); l1 = 4; }
++	else if (inet_pton(AF_INET6, s1, b1) == 1) l1 = 16;
++	if (inet_pton(AF_INET, s2, &a4) == 1) { memcpy(b2, &a4, 4); l2 = 4; }
++	else if (inet_pton(AF_INET6, s2, b2) == 1) l2 = 16;
++
++	if (!l1 || l1 != l2)
++		lua_pushnil(L);
++	else if ((pid = flow_pid_get_by_tuple(b1, p1, b2, p2, l1, proto)) != 0)
++		lua_pushinteger(L, pid);
++	else
++		lua_pushnil(L);
++
++	LUA_STACK_GUARD_RETURN(L, 1)
++}
++static int luacall_orch_proc_name(lua_State *L)
++{
++	// orch_proc_name(pid) -> "chrome.exe" | nil
++	// basename exe в нижнем регистре по pid. Кэш внутри движка (flow_pid.c), syscall не на каждый вызов.
++	// nil: pid неизвестен/системный (0/4), процесс не открылся по правам, не-Windows, WINWS2_NO_FLOW_PID
++	lua_check_argc(L,"orch_proc_name", 1);
++
++	LUA_STACK_GUARD_ENTER(L)
++
++	char name[FLOW_PROC_NAME_MAX];
++
++	if (lua_isnumber(L, 1) && flow_proc_name((uint32_t)lua_tointeger(L, 1), name, sizeof(name)))
++		lua_pushlstring(L, name, strlen(name));
++	else
++		lua_pushnil(L);
++
++	LUA_STACK_GUARD_RETURN(L, 1)
++}
+ static int luacall_gettid(lua_State *L)
+ {
+ 	lua_check_argc(L,"gettid", 0);
+@@ -4619,6 +4679,11 @@ static void lua_init_functions(void)
+ 		{"getpid",luacall_getpid},
+ 		{"gettid",luacall_gettid},
+ 
++		// per-packet/per-flow pid через WinDivert FLOW layer (Windows; иначе nil). контракт оркестратора: desync.pid + ORCH_PID_RULES
++		{"orch_flow_pid",luacall_orch_flow_pid},
++		// basename exe в нижнем регистре по pid ("chrome.exe") или nil. кэш внутри движка
++		{"orch_proc_name",luacall_orch_proc_name},
++
+ 		// convert table representation to blob or vise versa
+ 		{"reconstruct_tcphdr",luacall_reconstruct_tcphdr},
+ 		{"reconstruct_udphdr",luacall_reconstruct_udphdr},
+diff --git a/nfq2/lua.h b/nfq2/lua.h
+index c957daf..7f5e8ff 100644
+--- a/nfq2/lua.h
++++ b/nfq2/lua.h
+@@ -124,6 +124,7 @@ struct s_lua_desync_context
+ 	t_ctrack *ctrack;
+ 	bool incoming, cancel;
+ 	bool valid;
++	uint32_t pid; // pid процесса текущего пакета (FLOW layer), 0 = неизвестен. заполняется в desync() из flow_pid
+ };
+ typedef struct s_lua_desync_context t_lua_desync_context;
+ 
+diff --git a/nfq2/nfqws.c b/nfq2/nfqws.c
+index 776448f..0de0bfd 100644
+--- a/nfq2/nfqws.c
++++ b/nfq2/nfqws.c
+@@ -13,6 +13,7 @@
+ #include "pools.h"
+ #include "timer.h"
+ #include "lua.h"
++#include "flow_pid.h"
+ #include "crypto/aes.h"
+ 
+ #include <stdio.h>
+@@ -881,6 +882,11 @@ static int win_main(void)
+ 		res=w_win32_error; goto ex;
+ 	}
+ 
++	// per-packet pid через второй WinDivert handle на FLOW layer (до win_sandbox, чтобы handle открылся с полными правами).
++	// при неудаче движок продолжает работать, desync.pid будет 0. выключается WINWS2_NO_FLOW_PID=1
++	if (!flow_pid_start())
++		DLOG_CONDUP("flow_pid: FLOW layer pid map is NOT active, desync.pid will be 0\n");
++
+ 	if (!(packets = malloc(WINDIVERT_PACKET_BUF_SIZE)) || !(mod = malloc(RECONSTRUCT_MAX_SIZE)))
+ 	{
+ 		res=ERROR_NOT_ENOUGH_MEMORY; goto ex;
+@@ -1019,6 +1025,7 @@ static int win_main(void)
+ ex:
+ 	free(mod);
+ 	free(packets);
++	flow_pid_stop();
+ 	win_dark_deinit();
+ 	lua_shutdown();
+ 	rawsend_cleanup();

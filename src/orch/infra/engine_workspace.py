@@ -1,7 +1,7 @@
 """Зеркало поставки движка: data/engine (синка read-only из установки).
 
 При старте приложения зеркало синкается из установки (``zapret_root``,
-по умолчанию ``C:/Zapret/Dev``):
+по умолчанию ``_runtime/engine``):
 
 - ``exe/``         — все файлы, без вложенных каталогов;
 - ``lua/``         — рекурсивно;
@@ -89,6 +89,8 @@ def _load_manifest(layout: Layout) -> dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
+    except FileNotFoundError:
+        return {}
     except (OSError, json.JSONDecodeError, ValueError) as error:
         log(f"Манифест зеркала не прочитан ({error}); будет пересобран: {path}", "WARNING")
         return {}

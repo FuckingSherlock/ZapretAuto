@@ -1,0 +1,2 @@
+scripts/build_winws.sh text eol=lf
+packaging/winws2-flow-pid.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

@@ -1,4 +1,5 @@
-zapret_root = "C:/Zapret/Dev"
+# Пустое значение: встроенный движок из _runtime/engine. Внешний каталог необязателен.
+zapret_root = ""
 host = "127.0.0.1"
 port = 8790
 discord_restart_enabled = true

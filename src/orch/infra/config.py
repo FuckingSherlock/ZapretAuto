@@ -22,7 +22,8 @@ PROJECT_ROOT_ENV = "ORCH_PROJECT_ROOT"
 CONFIG_FILE_NAME = "config.toml"
 DATA_DIR_NAME = "data"
 
-DEFAULT_ZAPRET_ROOT = "C:/Zapret/Dev"
+DEFAULT_ZAPRET_ROOT = ""
+_LEGACY_ZAPRET_ROOT = Path("C:/Zapret/Dev")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 DEFAULT_UPDATE_REPOSITORY = "FuckingSherlock/ZapretAuto"
@@ -50,6 +51,22 @@ def project_root() -> Path:
         # Конфиг и данные лежат рядом с exe, отдельно от каталога ресурсов PyInstaller.
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[3]
+
+
+def resolve_zapret_root(value: str, app_root: Path) -> Path:
+    """Пустой путь = движок поставки. Валидный прежний каталог всегда приоритетнее."""
+    bundled = app_root / "_runtime" / "engine"
+    value = value.strip()
+    if not value:
+        return bundled
+    external = Path(value)
+    if not external.is_absolute():
+        external = app_root / external
+    # В ZIP до 0.1.2 этот путь был шаблонным. Невалидный пользовательский путь
+    # не подменяем молча; исключение только для прежнего отсутствующего дефолта.
+    if external == _LEGACY_ZAPRET_ROOT and not (external / "exe" / "winws2.exe").is_file():
+        return bundled
+    return external
 
 
 def config_path() -> Path:
@@ -569,7 +586,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         return policies
 
     cfg = AppConfig(
-        zapret_root=_as_str(raw.get("zapret_root"), DEFAULT_ZAPRET_ROOT),
+        zapret_root=str(resolve_zapret_root(
+            _as_str(raw.get("zapret_root"), DEFAULT_ZAPRET_ROOT), file_path.absolute().parent
+        )),
         host=_as_str(raw.get("host"), DEFAULT_HOST),
         port=_as_int(raw.get("port"), DEFAULT_PORT, minimum=1, maximum=65535),
         discord_restart_enabled=_as_bool(raw.get("discord_restart_enabled"), True),

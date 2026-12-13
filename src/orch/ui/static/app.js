@@ -17,7 +17,7 @@ import { initStrategies, reloadStrategies } from "./js/pages/strategies.js";
 import { initProcesses, reloadProcesses } from "./js/pages/processes.js";
 import { initSettings, loadSettingsPage } from "./js/pages/settings.js";
 
-const APP_VERSION = "v0.1.1";
+const APP_VERSION = "v0.1.2";
 
 /** Загрузчики данных по страницам (вызываются при каждом входе на страницу) */
 const pageLoaders = {

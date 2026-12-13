@@ -2,6 +2,31 @@ ZapretAuto includes code derived from ZapretGUI 21.1.7.313.
 Source: https://github.com/zapret-discordyoutube/zapretgui/tree/21.1.7.313
 The original MIT notice is in licenses/ZapretGUI-MIT.txt.
 
+Portable engine in _runtime/engine:
+
+  The Lua files, configuration, binary data, filter files and catalog text
+  are unchanged runtime resources from ZapretGUI 21.1.7.313 (MIT, above).
+  Only entries listed in packaging/engine-resources.json are included.
+  The Windows GUI, installer and its native binaries are not distributed.
+
+  winws2.exe: zapret2-fork f01107c385e60de5f6df7512720e11a2ebfc4f6d
+  with the ZapretAuto process attribution patch. Upstream: MIT, bol-van.
+  https://github.com/zapret-discordyoutube/zapret2-fork/tree/f01107c385e60de5f6df7512720e11a2ebfc4f6d
+  OpenResty LuaJIT2 v2.1-20250826 and zlib 1.3.2 are linked statically.
+  See licenses/zapret2-MIT.txt, licenses/zapret2-headers.txt,
+  licenses/LuaJIT-COPYRIGHT.txt and licenses/zlib-LICENSE.txt.
+
+  WinDivert 2.2.2 by Basil, unmodified WinDivert.dll and WinDivert64.sys:
+  https://github.com/basil00/WinDivert/releases/tag/v2.2.2
+  Distributed under LGPLv3. See licenses/WinDivert-LICENSE.txt for the
+  full terms. Complete corresponding source and build scripts accompany
+  this distribution in licenses/WinDivert-2.2.2-source.zip.
+  These components are separate and replaceable. To use compatible
+  replacements, copy the engine directory elsewhere and point zapret_root
+  at that directory. Windows requires a properly signed driver.
+  Reverse engineering to debug modifications to LGPL components is
+  permitted. The licenses listed here apply to the respective components.
+
 ZapretAuto uses dynamically linked, unmodified Qt and Qt for Python
 (PySide6 and Shiboken6) {qt_version} under the GNU LGPL version 3.
 The license texts are in licenses/LGPL-3.0-only.txt and

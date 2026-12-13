@@ -2,7 +2,7 @@
 
 Ключевое отличие от донора: winws2 запускается из ЗЕРКАЛА ``data/engine``,
 структура которого повторяет установку (exe/, lua/, bin/, windivert.filter/),
-а read-only установка по ``zapret_root`` (дефолт ``C:/Zapret/Dev``) только
+а read-only установка по ``zapret_root`` (дефолт ``_runtime/engine``) только
 читается — синка зеркала в ``orch.infra.engine_workspace``.
 
 Совместимость с core (copy-out из zapretgui):

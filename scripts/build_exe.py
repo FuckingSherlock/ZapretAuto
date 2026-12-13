@@ -179,6 +179,7 @@ def main() -> int:
     args = _parse_args()
     if args.dry_run:
         print("[dry-run] Electron: scripts/build_shell.py")
+        print("[dry-run] Движок: scripts/build_engine.py → _runtime/engine")
         print(f"[dry-run] PyInstaller: {SPEC.name}, onedir в {BUILD}")
         print(f"[dry-run] Объединение: {PACKAGE / EXE_NAME} + {RUNTIME_NAME}/shell/")
         print(f"[dry-run] Версия из pyproject.toml записывается в {RUNTIME_NAME}/version.txt")
@@ -189,6 +190,7 @@ def main() -> int:
         return 0
 
     from build_shell import ARTIFACT, UNPACKED, build_shell
+    from build_engine import stage_engine
 
     with (PROJECT / "pyproject.toml").open("rb") as stream:
         version = tomllib.load(stream)["project"]["version"]
@@ -232,6 +234,7 @@ def main() -> int:
                 return result.returncode
             shutil.copytree(UNPACKED, runtime / "shell")
             _stage_runtime_metadata(runtime, version)
+            stage_engine(runtime)
             archive = stage / RELEASE_ZIP.name
             if args.release_zip:
                 _write_update_assets(stage / "update-assets", staged, version)
@@ -246,7 +249,7 @@ def main() -> int:
                 _publish_update_assets(stage / "update-assets", stage / "previous-update-assets")
                 print(f"Архив: {RELEASE_ZIP}")
                 print(f"Файлы обновления: {UPDATE_ASSETS}")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"Ошибка упаковки ZapretAuto: {exc}", file=sys.stderr)
         return 1
     return 0
