@@ -344,3 +344,77 @@ def test_apply_rejects_manifest_with_user_data_path(tmp_path):
     assert not (stage / "complete").exists()
     assert (stage / "error.txt").exists()
     assert start_calls(restart_log) == []
+
+
+def test_v2_prepare_apply_and_recover_obsolete_file(tmp_path):
+    """Настоящий план v2 и хелпер, без запуска установленного приложения."""
+    from orch.service.delta_update import DeltaUpdater
+    from orch.service.update_pack import INDEX_PATH, write_pack
+
+    root = make_root(tmp_path)
+    obsolete = root / "_runtime/old.dll"
+    obsolete.write_bytes(b"old-runtime")
+    write_pack(tmp_path / "old-assets", root, OLD_VERSION.decode())
+    staged = tmp_path / "next"
+    (staged / "_runtime").mkdir(parents=True)
+    (staged / BACKEND).write_bytes(NEW_BACKEND)
+    (staged / VERSION).write_bytes(b"1.0.1")
+    assets = tmp_path / "assets"
+    write_pack(assets, staged, "1.0.1")
+    stage = tmp_path / ("ZapretAuto-update-" + uuid.uuid4().hex)
+    stage.mkdir()
+
+    class Checker:
+        def status(self):
+            return {"state": "available", "latest_version": "v1.0.1"}
+
+    updater = DeltaUpdater(
+        "FuckingSherlock/ZapretAuto", root, Checker(), stage_factory=lambda: stage,
+        download=lambda url, limit: (assets / url.split("/")[-1]).read_bytes(),
+        download_range=lambda url, start, size, total: (assets / url.split("/")[-1]).read_bytes()[start:start+size],
+    )
+    updater._prepare()
+    assert updater.status()["state"] == "ready", updater.status()
+    result, log = run_helper(stage)
+    assert result.returncode == 0, result.stderr
+    assert (root / BACKEND).read_bytes() == NEW_BACKEND
+    assert (root / VERSION).read_bytes() == b"1.0.1"
+    assert (root / INDEX_PATH).read_bytes() == (staged / INDEX_PATH).read_bytes()
+    assert not obsolete.exists()
+    assert start_calls(log) == [(str(root / "ZapretAuto.exe"), str(root))]
+    assert_user_data_intact(root)
+
+    # Восстановление после прерывания сразу после удаления, по тому же формату журнала.
+    recovery = make_stage(tmp_path, root, {})
+    backup = recovery / "backup/0"
+    backup.parent.mkdir()
+    backup.write_bytes(b"old-runtime")
+    (recovery / "journal.json").write_text(json.dumps([
+        {"path": "_runtime/old.dll", "existed": True, "backup": str(backup)}
+    ]), encoding="utf-8")
+    result, log = run_helper(recovery, recover_only=True, expected_root=root)
+    assert result.returncode == 0, result.stderr
+    assert obsolete.read_bytes() == b"old-runtime"
+    assert not start_calls(log)
+    assert_user_data_intact(root)
+
+
+@pytest.mark.parametrize("relative", ["_runtime/modified.dll", BACKEND, VERSION])
+def test_delete_rechecks_ownership_and_hash_before_shutdown(tmp_path, relative):
+    root = make_root(tmp_path)
+    if relative == "_runtime/modified.dll":
+        (root / relative).write_bytes(b"old")
+    stage = make_stage(tmp_path, root, {relative: (root / relative).read_bytes()})
+    plan_path = stage / "plan.json"
+    plan = json.loads(plan_path.read_text())
+    plan["files"][0]["delete"] = True
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    if relative == "_runtime/modified.dll":
+        (root / relative).write_bytes(b"new")
+    before = (root / relative).read_bytes()
+    result, log = run_helper(stage)
+    assert result.returncode != 0
+    assert not (stage / "ready").exists()
+    assert (root / relative).read_bytes() == before
+    assert not start_calls(log)
+    assert_user_data_intact(root)

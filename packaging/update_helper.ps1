@@ -54,6 +54,17 @@ function Assert-RelativePath([string]$relative) {
     }
 }
 
+function Assert-ObsoleteFile([string]$target, $entry) {
+    $relative = [string]$entry.path
+    if ($entry.delete -isnot [bool] -or $relative -cnotlike '_runtime/*' -or
+        $relative -in @('_runtime/version.txt', '_runtime/ZapretAuto-index-v2.json') -or
+        -not (Test-Path -LiteralPath $target -PathType Leaf) -or
+        (Get-Item -LiteralPath $target -Force).Length -ne [long]$entry.size -or
+        (Get-ComponentHash $target) -ine $entry.sha256) {
+        throw "Устаревший компонент изменён или не подлежит удалению: $relative"
+    }
+}
+
 Assert-NoReparse $stagePath
 $acl = Get-Acl -LiteralPath $stagePath
 if (-not $acl.AreAccessRulesProtected) { throw 'Права каталога обновления не защищены' }
@@ -145,7 +156,9 @@ try {
         $target = Join-Path $root ($relative.Replace('/', '\'))
         Assert-NoReparse $source
         Assert-NoReparse $target
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or
+        if ($entry.delete) {
+            Assert-ObsoleteFile $target $entry
+        } elseif (-not (Test-Path -LiteralPath $source -PathType Leaf) -or
             (Get-Item -LiteralPath $source).Length -ne [long]$entry.size -or
             (Get-ComponentHash $source) -ine $hash) {
             throw "Повреждён файл обновления: $relative"
@@ -163,13 +176,19 @@ try {
         $relative = [string]$entry.path
         $target = Join-Path $root ($relative.Replace('/', '\'))
         Assert-NoReparse $target
+        if ($entry.delete) { Assert-ObsoleteFile $target $entry }
         $backup = Join-Path $backupDir ([string]$journal.Count)
         $existed = Test-Path -LiteralPath $target -PathType Leaf
         if ($existed) { Copy-Item -LiteralPath $target -Destination $backup }
         $journal.Add([pscustomobject]@{path=$relative; existed=$existed; backup=$backup})
         Write-JsonAtomic $journalPath @($journal.ToArray())
+        if ($entry.delete) {
+            Remove-Item -LiteralPath $target -Force
+            continue
+        }
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
         $temp = "$target.zapretauto-update"
+        Assert-NoReparse $temp
         Copy-Item -LiteralPath (Join-Path (Join-Path $stagePath 'files') $entry.sha256) -Destination $temp -Force
         Move-Item -LiteralPath $temp -Destination $target -Force
     }

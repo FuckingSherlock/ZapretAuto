@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -116,32 +115,13 @@ def _write_release_zip(archive: Path, staged: Path) -> None:
 
 
 def _write_update_assets(destination: Path, staged: Path, version: str) -> None:
-    """Манифест поставки и архивы файлов для пофайлового обновления."""
-    destination.mkdir()
-    files = [staged / BACKEND_NAME]
-    files.extend(path for path in sorted((staged / RUNTIME_NAME).rglob("*")) if path.is_file())
-    entries = []
-    assets = set()
-    for path in files:
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        asset = f"file-{digest}.zip"
-        entries.append({
-            "path": path.relative_to(staged).as_posix(),
-            "sha256": digest,
-            "size": path.stat().st_size,
-            "asset": asset,
-        })
-        if asset not in assets:
-            if len(assets) >= 998:
-                raise ValueError("Слишком много файлов для публикации GitHub Releases")
-            with ZipFile(destination / asset, "w", compression=ZIP_DEFLATED, compresslevel=4) as bundle:
-                bundle.write(path, "content")
-            assets.add(asset)
-    (destination / "ZapretAuto-manifest.json").write_text(
-        json.dumps({"version": version, "files": entries}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    """Два вложения для обновлений, независимо от количества файлов поставки."""
+    sys.path.insert(0, str(PROJECT / "src"))
+    try:
+        from orch.service.update_pack import write_pack
+    finally:
+        sys.path.pop(0)
+    write_pack(destination, staged, version)
 
 
 def _publish_update_assets(staged: Path, backup: Path) -> None:
@@ -205,7 +185,7 @@ def main() -> int:
         print("[dry-run] config.toml копируется при отсутствии, BUILD-INFO.txt пишется в dist/")
         if args.release_zip:
             print(f"[dry-run] Архив для GitHub Releases: {RELEASE_ZIP}")
-            print(f"[dry-run] Манифест и архивы файлов: {UPDATE_ASSETS}")
+            print(f"[dry-run] Индекс v2 и пакет блоков: {UPDATE_ASSETS}")
         return 0
 
     from build_shell import ARTIFACT, UNPACKED, build_shell
@@ -254,8 +234,8 @@ def main() -> int:
             _stage_runtime_metadata(runtime, version)
             archive = stage / RELEASE_ZIP.name
             if args.release_zip:
-                _write_release_zip(archive, staged)
                 _write_update_assets(stage / "update-assets", staged, version)
+                _write_release_zip(archive, staged)
             _publish(staged)
             _write_build_info(
                 PACKAGE / EXE_NAME, PACKAGE / RUNTIME_NAME / "shell" / ARTIFACT.name,
