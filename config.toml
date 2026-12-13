@@ -1,0 +1,268 @@
+zapret_root = "C:/Zapret/Dev"
+host = "127.0.0.1"
+port = 8790
+discord_restart_enabled = true
+auto_restart_engine_on_exit = true
+
+[updates]
+# Публичный канал GitHub Releases. Пустая строка отключает проверку.
+repository = "FuckingSherlock/ZapretAuto"
+
+[probes]
+enabled = true
+interval_sec = 300
+concurrency = 6
+timeout_sec = 5
+max_targets = 10
+baseline_local_port_min = 41500
+baseline_local_port_max = 41515
+doh_endpoints = [
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/dns-query",
+]
+public_ip_endpoints = [
+    "https://checkip.amazonaws.com",
+    "https://api.ipify.org",
+]
+
+[probes.learning]
+# Probe-driven learning v1 (docs/probe-driven-learning.md): на FAIL-стрик
+# TLS-хоста (trigger_fails FAIL за window_sec без SUCCESS между ними) сервис
+# гонит пробную пачку — активные TLS-пробы с ephemeral-портом ЧЕРЕЗ движок.
+# Для движка проба — обычное соединение хоста: SUCCESS/FAIL попадают в тот же
+# slm_quality, ротация/LOCK отрабатывают сами; отдельной сервисной механики
+# вердиктов нет. Вердикт самой пробы (наблюдаемость) — любой корректный
+# HTTP-ответ = путь жив, обрыв/timeout/RST = FAIL (как у direct-пробы).
+# Ретраев нет: одна проба = один выстрел, вердикт есть вердикт.
+#
+# trigger_fails / window_sec — порог FAIL-стрика, запускающий пачку;
+# pacing_sec — пауза между пробами пачки (+джиттер до половины);
+# max_attempts — предел проб в пачке (≈2× числа стратегий);
+# cooldown_sec — кулдаун на хост после пачки, независимо от результата;
+# max_parallel_hosts — сколько пачек одновременно (одна проба в пачке, т.е.
+#   это же и предел одновременных проб);
+# hourly_budget — жёсткий почасовой предел пачек: исчерпание видно строкой
+#   [LEARN-PROBE] в логе, ничего не пропадает молча;
+# exclude — суффикс-лист хостов, которых пробовать нельзя (античиты;
+#   "ac.ea.com" накрывает и eaanticheat.ac.ea.com). Банки/платёжки —
+#   дописать по месту;
+# exclude_file — дополнительный файл-список (один домен на строку, #
+#   — комментарий), читается заново раз в минуту; пусто = нет файла.
+enabled = true
+trigger_fails = 3
+window_sec = 120
+pacing_sec = 1.5
+max_attempts = 40
+cooldown_sec = 900
+max_parallel_hosts = 2
+hourly_budget = 30
+exclude = [
+    "eaanticheat.ac.ea.com",
+    "ac.ea.com",
+    "easyanticheat.games",
+    "battleeye.com",
+]
+exclude_file = ""
+
+[priors]
+enabled = false
+park_after_fails = 12
+park_hours = 6
+beta_prior = 2.0
+
+[locks]
+lock_fails_tcp = 3
+lock_fails_udp = 1
+
+[direct_ok]
+# direct-first: гистерезис снятия прямой цели и direct-fallback
+# (docs/direct-fallback.md). Значения ниже — дефолты, секцию можно не держать.
+# remove_fails — сколько FAIL подряд снимает цель с прямого прохода;
+# readd_cooldown_sec — пауза перед повторной baseline-пробой снятой цели;
+# apply_min_interval_sec — минимальный интервал между direct_ok-рестартами движка.
+remove_fails = 3
+readd_cooldown_sec = 600
+apply_min_interval_sec = 300
+# fallback_fail_streak — сколько FAIL ПОДРЯД без единого SUCCESS по цели вне
+#   direct_ok включает direct-fallback («обход хуже ничего»);
+# fallback_after_sec — цепочка FAIL должна длиться непрерывно дольше этого срока
+#   (любой SUCCESS в цепочке сбрасывает счётчик);
+# fallback_hold_sec — на сколько цель ставится в direct-fallback: обучение
+#   приостановлено, пакеты идут прямым проходом (preload pass). Пауза короткая —
+#   это восстановление доступности. Повторный фоллбэк удваивает срок,
+#   максимум — сутки (86400).
+# Важно: FAIL-стрик по direct_ok-цели — НЕ фоллбэк: такая цель снимается с
+#   прямого прохода и снова учится (remove_fails).
+fallback_fail_streak = 12
+fallback_after_sec = 60
+fallback_hold_sec = 1800
+
+[dns]
+# DNS-политика (docs/dns-policy.md): системный DNS может быть спуфлен
+# провайдером, движок принимает спуфнутый ответ за истину.
+# enabled — детектор [DNS-MISMATCH]: для хостов из потоков движка сравниваем
+#   системный резолв с DoH (эндпоинты/таймаут — из [probes] doh_endpoints /
+#   timeout_sec); каждое расхождение видно в логе/UI, никаких скрытых отсечек.
+# mode — system | doh | own: system — не трогаем системный резолвер (внешний
+#   менеджер/донор); doh/own — не реализовано (по доку), работаем как system.
+# interval_sec — период проверок (минимум 10).
+# pin_hosts — хосты, чьи DoH-ответы пиннятся в data/lists/doh-pinned.ipset;
+# pin_mismatched — пиннить и все детектированные расхождения.
+enabled = true
+mode = "system"
+interval_sec = 60
+pin_hosts = []
+pin_mismatched = false
+
+[process_rules]
+# enabled гасит весь процессный слой: и правила-исключения ([[process_rules.rules]],
+# --ipset-exclude), и политику по процессам ([process_rules.policies]).
+enabled = false
+
+# Политика «по процессу, а не по соединению» (docs/process-attribution.md §2 §3).
+# Ключ — basename exe в нижнем регистре, значение:
+#   "auto"       — штатное обучение (то же, что без записи);
+#   "pass"       — поставочная pass-стратегия (пакет не модифицируется);
+#   "strategy:N" — принудительная стратегия N из circular-конфига движка.
+# Применяется движком на каждом пакете (ORCH_PID_RULES в позднем lua-init).
+# Пустая таблица = слой выключен.
+[process_rules.policies]
+# "chrome.exe" = "auto"
+# "karing.exe" = "pass"
+# "apexlegends.exe" = "strategy:12"
+
+[direct_first]
+# Direct-first по периоду (docs/probe-driven-learning.md §5, правило 2):
+# для целей из перечисленных групп ПЕРВАЯ попытка за период — всегда pass
+# (direct), независимо от закреплённой стратегии. Не пустило — возвращаемся к
+# закреплённой/ротации и учимся дальше. Это обобщение штатного PASS-RETRY
+# (тот работает только для TCP и один раз за запуск движка).
+#
+# groups — имена групп целей, в нижнем регистре:
+#   "game"        — игровые серверы: IP из data/lists/user/game-servers.ipset
+#                   (пользовательский список, правится в UI) + игровые диапазоны
+#                   lists/game-ipset.txt / поставочных game-*.txt;
+#   "dom:ea.com"  — группа домена (NLD-cut, как в ORCH_DOMAIN_GROUP);
+#   "asn:AS1234"  — группа AS (как в ORCH_IP_RANGES);
+#   "ipset:<имя>" — группа поставочной UDP-подсети.
+# Пустой список (дефолт) = фича выключена, движок работает ровно как раньше.
+#
+# period_sec — период в секундах: на одну цель приходится не больше одной
+#   direct-попытки за период (минимум 1, максимум 86400).
+# proto — протоколы, к которым применяется direct-first: "tcp,udp" (дефолт),
+#   "tcp" или "udp". Для UDP «соединение» = поток 5-tuple: direct достаётся
+#   первому потоку цели в периоде, остальные идут закреплённой стратегией.
+groups = []
+period_sec = 600
+proto = "tcp,udp"
+
+[game]
+# Автообнаружение игровых серверов (docs/probe-driven-learning.md §5,
+# «Обнаружение игровых серверов»): поток от процесса игры на игровой порт —
+# это сервер игры, его IP дописывается в пользовательский список
+# data/lists/user/game-servers.ipset, откуда его берёт группа "game" (см.
+# [direct_first] выше). Списков в коде нет — «оба правила конфигурация».
+#
+# processes — basename exe процессов игры в нижнем регистре (можно полный
+#   путь: берётся последний компонент). Пусто (дефолт) = обнаружение выключено.
+# ports — игровые порты назначения ("27015-27200", "5056", ...). Порт не из
+#   этого набора (или из exclude_ports) игровым сервером не считается.
+# exclude_ports — порты, которые игровым сервером не считаются никогда:
+#   на 443/80 живёт весь остальной мир (TLS/QUIC), это лобби/матчмейкинг, они
+#   учатся как обычный TLS-хост.
+# Требует нашего патченного winws2: на донорском движке pid в логе нет, значит
+# имя процесса неизвестно и обнаружение молчит (это отдельный пункт деплоя).
+processes = []
+ports = ["27015-27200", "5056", "27002"]
+exclude_ports = [443, 80]
+
+[game_lock]
+# Групповой лок группы "game" (docs/probe-driven-learning.md §5, правило 1):
+# все цели группы — IP из игровых диапазонов (data/lists/user/game-servers.ipset
+# + lists/game-ipset.txt / поставочные game-*.txt) со «слепым» hostkey (без
+# SNI/домена) — учатся как ОДНА цель под синтетическим ключом "orchgame":
+# один набор стратегий, один лок, один авто-unlock. Рабочая стратегия,
+# найденная на одном сервере, применяется ко всем серверам группы, включая
+# новые (автообнаруженные) — их членство определяется IP, а не историей.
+# Доменные цели (лобби/матчмейкинг с SNI) группой не трогаются: они учатся
+# как обычные TLS-хосты.
+#
+# Предохранитель: сервер, стабильно проваливающийся ПОД действующим групповым
+# локом (unlock_fails FAIL подряд без единого SUCCESS; direct-попытки
+# direct-first не считаются), получает точечный авто-unlock — исключается из
+# группы и учится самостоятельно, как раньше. Исключение дописывается в
+# data/lists/user/game-servers-unlocked.ipset и переживает рестарт движка;
+# вернуть сервер в группу — убрать его строку из файла и перезапустить движок.
+#
+# enabled — отдельный ключ (НЕ связан с [direct_first].groups): direct-first
+#   это про прямые попытки, групповой лок — про обучение; связка делала бы
+#   выключение одной фичи невозможным без другой. Дефолт приложения — false
+#   (поведение движка прежнее); в этой поставке включён явно.
+# unlock_fails — порог предохранителя (минимум 1, максимум 1000).
+enabled = true
+unlock_fails = 3
+
+[gui]
+# Electron — окно и трей, подключённые к фоновому бэкенду.
+# qt — встроенный интерфейс (enabled = false оставляет только трей).
+# none — запуск без окна и трея.
+shell = "electron"
+enabled = true
+
+[engines]
+# Два экземпляра движка (docs/engine-instances.md): «общее» и «игры»
+# живут раздельными процессами winws2 со своими runtime-конфигами, логами и
+# обучением. Деление ПОСТОЯННОЕ (решение пользователя): фильтр «общего»
+# всегда = «весь трафик минус игровые порты» (игровые порты вычитаются из
+# его наборов автоматически), тумблер есть только у «игр» и добавляет
+# игровой экземпляр поверх неизменного «общего». При выключенном тумблере
+# игровой трафик вообще не захватывается WinDivert — идёт напрямую.
+#
+# enabled = false (дефолт) — один движок, поведение ровно как раньше
+# (обратная совместимость: /api/status без ключа engines, /api/engines → enabled
+# = false, старые ручки работают как прежде).
+# enabled = true без [[engines.instances]] — дефолтные наборы ниже (значения
+# повторяют DEFAULT_ENGINE_INSTANCES в src/orch/infra/config.py).
+#
+# Мастер-выключатель — прежние POST /api/engine/start|stop|restart: он
+# поднимает «general» ВСЕГДА и «games», если тумблер «игровой фильтр»
+# включён. Per-instance ручки — только для «games»: у «general» собственного
+# тумблера нет, он и есть мастер (enable/start/stop/restart на нём — 400).
+enabled = false
+
+# Явные экземпляры. Поля (все необязательные, кроме name):
+#   name            — имя латиницей/цифрами (general — primary: через него
+#                     работают legacy-ручки API: логи, обучение, whitelist);
+#   enabled         — тумблер; для «general» игнорируется (он управляется
+#                     мастером), осмыслен только у «games»;
+#   tcp_ports/udp_ports — наборы токенов "443" / "50000-50100" (пустой набор =
+#                     протокол не захватывается; оба пустых — отказ запуска).
+#                     Набор «general» — ДО вычитания игровых портов: их он
+#                     отдаёт «games» автоматически, дизъюнктность по построению;
+#   capture_inbound — перехватывать встречный поток (--wf-*-in). У игрового
+#                     выключено: входящие идут прямо в стек;
+#   raw_parts       — разрешённые --wf-raw-part поставки (базовые имена, без
+#                     «windivert_part.» и «.txt»); остальные вырезаются;
+#   learning_enabled — python-сторона обучения (LOCK/UNLOCK/history). У игрового
+#                     false: общий settings.sqlite3 не перетирается.
+#
+# [[engines.instances]]
+# name = "general"
+# tcp_ports = ["80", "443", "2053", "2083", "2087", "2096", "8443"]
+# udp_ports = ["443", "53", "3478", "19302", "19294-19344", "50000-50100"]
+# capture_inbound = true
+# raw_parts = ["stun_bidirectional", "discord_bidirectional", "quic_bidirectional"]
+# learning_enabled = true
+#
+# [[engines.instances]]
+# name = "games"
+# enabled = true
+# tcp_ports = ["9000", "27015-27200"]
+# udp_ports = ["5056", "27002", "27015-27200"]
+# capture_inbound = false
+# raw_parts = []
+# learning_enabled = false
+#
+# 443 и 80 нельзя отдавать игровому экземпляру: там живёт весь остальной мир.
+# Голос (Discord UDP 50000-50100 / 19294-19344, Telegram UDP 443) — всегда в
+# «общем»: ему нужен мягкий desync, а не игровые профили.

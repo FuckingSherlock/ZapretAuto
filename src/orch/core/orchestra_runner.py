@@ -1,0 +1,2737 @@
+# orchestra/orchestra_runner.py
+"""
+Circular Orchestra Runner - автоматическое обучение стратегий DPI bypass.
+
+Использует circular orchestrator:
+- combined_failure_detector (RST injection + silent drop)
+- strategy_stats (LOCK механизм после 3 успехов, UNLOCK после 2 failures)
+- domain_grouping (группировка субдоменов)
+
+Логи - только Python - компактные для гуи чтобы не было огромных winws2 debug логов.
+"""
+
+import os
+import re
+import shlex
+import subprocess
+import threading
+import json
+import glob
+import ipaddress
+import time
+import uuid
+from collections import deque
+from typing import Optional, Callable, Dict, List
+from datetime import datetime
+
+from orch.infra.logger import log
+
+from orch.core.runtime_config import (
+    apply_instance_filters,
+    build_orchestra_runtime_config,
+    build_probe_exclusion_raw_filter,
+)
+from orch.core.strategy_numbering import renumber_circular_strategies
+from orch.core import priors as core_priors
+from orch.core import direct as core_direct
+from orch.core import lua_priors as core_lua_priors
+from orch.core import pid_rules as core_pid_rules
+from orch.core import direct_first as core_direct_first
+from orch.core import game_servers as core_game_servers
+from orch.core import process_rules as core_process_rules
+from orch.infra.config import get_config as get_app_config
+from orch.infra.layout import APPLICATION_PATHS, ApplicationPaths
+from orch.infra.layout import ENGINE_WINWS2, EXE_NAME_WINWS2
+from orch.infra.layout import get_lists_dir
+
+from orch.infra.storage import (
+    get_orchestra_auto_restart_on_discord_fail,
+    get_orchestra_discord_fails_for_restart,
+    get_orchestra_keep_debug_file,
+    get_orchestra_whitelist_user_domains,
+    remove_orchestra_history_target,
+    remove_orchestra_locked_target,
+    remove_orchestra_user_blocked_target,
+    remove_orchestra_user_locked,
+    set_orchestra_whitelist_user_domains,
+)
+from orch.core.ignored_targets import (
+    get_orchestra_ignored_exact_domains,
+    is_orchestra_ignored_target,
+)
+from orch.core.log_parser import LogParser, EventType, ParsedEvent, nld_cut, ip_to_subnet16, is_local_ip
+from orch.core.blocked_strategies_manager import BlockedStrategiesManager
+from orch.core.locked_strategies_manager import (
+    LockedStrategiesManager,
+    ASKEY_ALL,
+    TCP_ASKEYS,
+    UDP_ASKEYS,
+    PROTO_TO_ASKEY,
+)
+from orch.infra.winws_engine import stop_process, wait_process_exit
+from orch.infra.winws_engine import (
+    DEFAULT_READY_TIMEOUT_SECONDS,
+    DEFAULT_SETTLE_SECONDS,
+    READY_MARKER,
+)
+
+# Контракт с log_parser.py: новые события AUTO_UNLOCK/LOCKED_USE (см. _read_output).
+# getattr-страховка: до вливания новых типов в парсер runner остаётся рабочим.
+_EVENT_AUTO_UNLOCK = getattr(EventType, "AUTO_UNLOCK", None)
+_EVENT_LOCKED_USE = getattr(EventType, "LOCKED_USE", None)
+
+LISTS_FOLDER = get_lists_dir()
+
+# Дополнительные --lua-init (пути относительно корня зеркала, без префикса @),
+# догружаемые при вклейке каталога стратегий: обязательный lua-блок движка
+# (порядок как в оригинале), которого нет в --lua-init поставки circular-config.
+# Проверено: все 60 desync-функций каталога оригинала покрываются поставкой
+# + этими тремя файлами.
+_CATALOG_EXTRA_LUA_ARGS: tuple[str, ...] = (
+    "lua/custom_diag.lua",
+    "lua/fakemultisplit.lua",
+    "lua/fakemultidisorder.lua",
+)
+
+# Строка, которой winws2 сообщает, что драйвер открыт и перехват начался.
+_ENGINE_READY_MARKER = READY_MARKER.decode("ascii")
+# Верхние границы ожиданий. Это не паузы: ожидание заканчивается сразу, как
+# только наступает событие (готовность, выход процесса, конец потока чтения).
+_STARTUP_READY_TIMEOUT_SEC = DEFAULT_READY_TIMEOUT_SECONDS
+_PROCESS_STOP_TIMEOUT_SEC = 5.0
+_READER_JOIN_TIMEOUT_SEC = 2.0
+
+# Лимиты истории завершённых сессий на один поток логов.
+MAX_ORCHESTRA_LOGS = 10
+MAX_LOG_HISTORY_BYTES = 64 * 1024 * 1024
+
+# Порог ротации активного файла, 8 МиБ.
+MAX_LOG_SIZE_BYTES = 8 * 1024 * 1024
+
+# Сколько ротаций одного session-лога хранить: .log.1 (предыдущий),
+# .log.2 (самый старый, удаляется при следующей ротации)
+LOG_ROTATIONS_TO_KEEP = 2
+
+# Сколько байт с конца лога читать для просмотра: окно всё равно держит
+# только последние строки, а сам файл бывает сотни мегабайт.
+LOG_VIEW_MAX_BYTES = 1024 * 1024
+
+# Интервал проверки размера файла (каждые N строк)
+LOG_SIZE_CHECK_INTERVAL = 1000
+
+# flush_history чаще этого интервала объединяется в один вызов: при
+# churn-шторме flush на каждое событие тормозил reader полной перезаписью.
+HISTORY_FLUSH_COALESCE_SEC = 2.0
+
+# Каждые столько неразобранных slm/circular_quality строк пишем debug-лог
+UNPARSED_QUALITY_LOG_EVERY = 500
+
+# Префиксы строк качества движка: если парсер их не разобрал — диагностика
+# рассинхрона log_parser с Lua (счётчик _stats["unparsed_quality"]).
+_UNPARSED_QUALITY_PREFIXES = (
+    "slm_quality",
+    "circular_quality",
+    "LUA: slm_quality",
+    "LUA: circular_quality",
+)
+
+# log_id приходит из API: только безопасные символы, никакого пути.
+_LOG_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_LOG_SESSION_ID_RE = re.compile(r"[0-9]{8}_[0-9]{6}(?:_[0-9a-fA-F]{6})?")
+
+# Белый список по умолчанию - сайты которые НЕ нужно обрабатывать
+# Эти сайты работают без DPI bypass или требуют особой обработки
+# Встраиваются автоматически при load_whitelist() как системные (нельзя удалить)
+DEFAULT_WHITELIST_DOMAINS = {
+    # Российские сервисы (работают без bypass)
+    "vk.com",
+    "vk.ru",
+    "vkvideo.ru",
+    "vk-portal.net",
+    "mycdn.me",
+    "userapi.com",
+    "mail.ru",
+    "max.ru",
+    "ok.ru",
+    "okcdn.ru",
+    "yandex.ru",
+    "ya.ru",
+    "yandex.net",
+    "yandex.by",
+    "yandex.kz",
+    "sberbank.ru",
+    "nalog.ru",
+    # Банки
+    "tinkoff.ru",
+    "alfabank.ru",
+    "vtb.ru",
+    # Государственные
+    "mos.ru",
+    "gosuslugi.ru",
+    "government.ru",
+    # Антивирусы и безопасность
+    "kaspersky.ru",
+    "kaspersky.com",
+    "drweb.ru",
+    "drweb.com",
+    # Microsoft (обычно работает)
+    "microsoft.com",
+    "live.com",
+    "office.com",
+    # Локальные адреса
+    "localhost",
+    "127.0.0.1",
+    # Образование
+    "netschool.edu22.info",
+    "edu22.info",
+    # Конструкторы сайтов
+    "tilda.ws",
+    "tilda.cc",
+    "tildacdn.com",
+    # AI сервисы (обычно работают)
+    "claude.ai",
+    "anthropic.com",
+    "claude.com",
+    # ozon
+    "ozon.ru",
+    "ozone.ru",
+    "ozonusercontent.com",
+    # wb
+    "wildberries.ru",
+    "wb.ru",
+    "wbbasket.ru",
+    # Telegram Proxy работает как отдельный модуль, оркестратор не должен его обучать.
+    *get_orchestra_ignored_exact_domains(),
+    # Игровые античиты: обход (фейки/сплиты по ClientHello) ломает их рукопожатие,
+    # игра виснет намертво; учить их нельзя в принципе. Суффиксное сопоставление
+    # покрывает поддомены (eaanticheat.ac.ea.com и т.п.).
+    "ac.ea.com",
+    "easyanticheat.net",
+    "battleye.com",
+}
+
+
+def _current_ipset_final_files(lists_folder: str) -> list[str]:
+    root = str(lists_folder or "")
+    names: set[str] = set()
+    for layer_name in ("base", "user"):
+        layer_dir = os.path.join(root, layer_name)
+        for path in glob.glob(os.path.join(layer_dir, "ipset-*.txt")):
+            names.add(os.path.basename(path))
+
+    result: list[str] = []
+    for name in sorted(names, key=str.casefold):
+        final_path = os.path.join(root, name)
+        if os.path.isfile(final_path):
+            result.append(final_path)
+    return result
+
+
+_CIRCULAR_LINE_RE = re.compile(r"^--lua-desync=(?:circular|circular_quality)(?::|$)", re.IGNORECASE)
+_STRATEGY_TAG_NUM_RE = re.compile(r":strategy=(\d+)")
+
+
+def _first_circular_block_strategy_count(renumbered_text: str) -> int:
+    """Максимальный номер ``:strategy=N`` в первом circular-блоке (основной tls-блок).
+
+    Блок начинается на первой строке ``--lua-desync=circular...`` и заканчивается
+    на следующей такой строке или на ``--new``. Нужен, чтобы посчитать count
+    стратегий для priors.permutation_for.
+    """
+    count = 0
+    in_block = False
+    for raw in (renumbered_text or "").splitlines():
+        stripped = (raw or "").strip()
+        if _CIRCULAR_LINE_RE.match(stripped):
+            if in_block:
+                break
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if stripped == "--new":
+            break
+        for match in _STRATEGY_TAG_NUM_RE.findall(stripped):
+            number = int(match)
+            if number > count:
+                count = number
+    return count
+
+
+def _is_default_whitelist_domain(hostname: str) -> bool:
+    """
+    Проверяет, является ли домен системным в whitelist (нельзя удалить).
+    Внутренняя функция для whitelist методов.
+    """
+    if not hostname:
+        return False
+    hostname = hostname.lower().strip().rstrip('.')  # Normalize: lowercase, trim, remove trailing dots
+    return hostname in DEFAULT_WHITELIST_DOMAINS
+
+
+# Локальные IP диапазоны (для UDP - проверяем IP напрямую)
+LOCAL_IP_PREFIXES = (
+    # IPv4
+    "127.",        # Loopback
+    "10.",         # Private Class A
+    "192.168.",    # Private Class C
+    "172.16.", "172.17.", "172.18.", "172.19.",  # Private Class B
+    "172.20.", "172.21.", "172.22.", "172.23.",
+    "172.24.", "172.25.", "172.26.", "172.27.",
+    "172.28.", "172.29.", "172.30.", "172.31.",
+    "169.254.",    # Link-local
+    "0.",          # This network
+    # IPv6
+    "::1",         # Loopback
+    "fe80:",       # Link-local
+    "fc00:", "fd00:",  # Unique local (private)
+)
+
+# Константы для скрытого запуска процесса
+SW_HIDE = 0
+CREATE_NO_WINDOW = 0x08000000
+STARTF_USESHOWWINDOW = 0x00000001
+
+class OrchestraRunner:
+    """
+    Runner для circular оркестратора с автоматическим обучением.
+
+    Особенности:
+    - Использует circular orchestrator
+    - Детекция: RST injection + silent drop + SUCCESS по байтам (2KB)
+    - LOCK после 3 успехов на одной стратегии
+    - UNLOCK после 2 failures (автоматическое переобучение)
+    - Группировка субдоменов (googlevideo.com, youtube.com и т.д.)
+    - Python логи (компактные)
+    """
+
+    def __init__(self, zapret_path: str = None, instance=None):
+        paths = APPLICATION_PATHS if zapret_path is None else ApplicationPaths.from_root(zapret_path)
+        self.zapret_path = str(paths.root)
+        self.winws_exe = str(paths.exe_dir / EXE_NAME_WINWS2)
+        self.lua_path = str(paths.lua_dir)
+        self.logs_path = str(paths.logs_dir)
+        self.bin_path = str(paths.bin_dir)
+        # Генерируемые в рантайме файлы живут в user\lua — каталог установщика
+        # lua\ остаётся неизменяемым (только поставка).
+        self.user_lua_path = str(paths.user_lua_dir)
+
+        # Экземпляр движка (docs/engine-instances.md): свой runtime-конфиг и
+        # свой лог-поток на экземпляр; None = прежнее поведение одного движка
+        # (обратная совместимость, все пути/имена файлов — как раньше).
+        # ``instance`` — orch.core.engine_instances.EngineInstanceSpec; аннотация
+        # не строкой, а без типа, чтобы core-модули не сцеплялись на импорте.
+        self.instance = instance
+        self.instance_name = str(getattr(instance, "name", "") or "")
+        # Python-сторона обучения выключается у инстансов без learning
+        # (у «games»): LOCK/UNLOCK/история не пишутся в общий settings.sqlite3,
+        # иначе два экземпляра перетирали бы локи друг друга stale-снапшотами.
+        self.learning_enabled = True if instance is None else bool(
+            getattr(instance, "learning_enabled", True)
+        )
+        self._log_prefix = f"orchestra_{self.instance_name}" if self.instance_name else "orchestra"
+
+        # ВАЖНО: circular-config.txt — СТАТИЧЕСКИЙ файл поставки в lua\. Он входит
+        # в манифест целостности установки и только читается. winws2 всегда
+        # запускается с рабочей копией из user\lua (см. orchestra.runtime_config).
+        self.config_path = os.path.join(self.lua_path, "circular-config.txt")
+        if self.instance_name:
+            self.runtime_config_path = os.path.join(
+                self.user_lua_path, f"circular-config.{self.instance_name}.runtime.txt"
+            )
+        else:
+            self.runtime_config_path = os.path.join(self.user_lua_path, "circular-config.runtime.txt")
+
+        # Белый список (exclude hostlist); путь user/lua/whitelist.txt прописан
+        # в circular-config.txt относительно корня установки (cwd запуска winws2)
+        self.whitelist_path = os.path.join(self.user_lua_path, "whitelist.txt")
+
+        # Debug log от winws2 (для детекции LOCKED/UNLOCKING)
+        # Теперь используем уникальные имена с ID сессии
+        self.current_log_id: Optional[str] = None
+        self.debug_log_path: Optional[str] = None
+        # Загружаем настройку сохранения debug файла из settings.sqlite3
+        self.keep_debug_file = bool(get_orchestra_keep_debug_file())
+
+        # Загружаем настройку авторестарта при Discord FAIL
+        self.auto_restart_on_discord_fail = bool(get_orchestra_auto_restart_on_discord_fail())
+        # Перезапуск Discord идёт в своём потоке: поток чтения вывода winws2
+        # не должен ждать его (иначе переполнится канал вывода).
+        self._discord_restart_thread: Optional[threading.Thread] = None
+
+        # Счётчик Discord FAIL для рестарта (рестарт только после N фейлов подряд)
+        self.discord_fail_count = 0
+        self.discord_fails_threshold = int(get_orchestra_discord_fails_for_restart())
+
+        # Пороги автолока: сколько подряд идущих SUCCESS нужно цели до auto-LOCK
+        # (в _read_output lock_threshold сравнивается со _success_counts — это
+        # успехи, не фейлы). Имена полей lock_fails_* — контракт settings API:
+        # commands.py читает [locks] config.toml и ставит эти же поля снаружи.
+        app_cfg = get_app_config()
+        self.lock_fails_tcp = int(app_cfg.lock_fails_tcp)
+        self.lock_fails_udp = int(app_cfg.lock_fails_udp)
+
+        # Состояние
+        self.running_process: Optional[subprocess.Popen] = None
+        self.output_thread: Optional[threading.Thread] = None
+        self.stop_event = threading.Event()
+        # Подтверждение запуска: поток чтения вывода взводит событие, когда
+        # winws2 сообщил о готовности или когда его вывод закончился (процесс
+        # умер). start() ждёт именно это событие, а не фиксированную паузу.
+        self._startup_signal = threading.Event()
+        self._startup_ready = False
+
+        # Менеджеры стратегий
+        self.blocked_manager = BlockedStrategiesManager()
+        self.locked_manager = LockedStrategiesManager(blocked_manager=self.blocked_manager)
+        # Обратная ссылка: blocked нужен locked для удаления конфликтующих locks
+        self.blocked_manager.set_locked_manager(self.locked_manager)
+
+        # Кэши ipset подсетей для UDP (игры/Discord/QUIC)
+        self.ipset_networks: list[tuple[ipaddress._BaseNetwork, str]] = []
+
+        # Белый список (exclude list) - домены которые НЕ обрабатываются
+        self.user_whitelist: list = []  # Только пользовательские (из settings.sqlite3)
+        self.whitelist: set = set()     # Полный список (default + user) для генерации файла
+
+        # Callbacks
+        self._output_cb: Optional[Callable[[str], None]] = None
+        self.lock_callback: Optional[Callable[[str, int], None]] = None
+        self.unlock_callback: Optional[Callable[[str], None]] = None
+
+        # LOCKED-USE: движок эмитит событие на КАЖДОЕ соединение к залоченной
+        # цели (десятки в секунду) — в лог такие строки НЕ попадают вовсе.
+        # Счётчики копятся по (askey, host) → {strategy: n} и приписываются
+        # к СЛЕДУЮЩЕМУ исходу того же ключа суффиксом «· лок ×N» (ревью
+        # Mistral: ключ СО стратегией — исход другой стратегии счётчик не
+        # забирает; счётчики сносятся при UNLOCK/RESET/смене лока, иначе
+        # stale ×N прилипает к новому локу с тем же номером). Затяжной поток
+        # соединений без исходов подсвечивается heartbeat'ом раз в 10 c
+        # («лок жив»), лениво, без таймер-потока.
+        self._lu_lock = threading.Lock()
+        self._lu_counts: Dict[tuple, Dict[str, int]] = {}
+        self._lu_last_seen: Dict[tuple, float] = {}
+        self._lu_last_flush: float = 0.0
+        self._lu_flush_interval_sec = 10.0
+        self._lu_active_window_sec = 60.0  # heartbeat: ключ «жив» если last seen в этом окне
+        self._lu_max_keys = 6000
+
+        # Мониторинг активности (для подсказок пользователю)
+        self.last_activity_time: Optional[float] = None
+        self.inactivity_warning_shown: bool = False
+
+        # Диагностика старта/быстрого падения процесса
+        self.last_start_error: str = ""
+        self.last_exit_info: Optional[dict] = None
+        self.last_start_attempt_ts: float = 0.0
+        self._recent_output_lines = deque(maxlen=60)
+        self.last_launch_config_path: str = ""
+        self.last_launch_command: List[str] = []
+        self._startup_forwarded_signatures = deque(maxlen=80)
+        self._ignored_runtime_targets_logged: set[str] = set()
+
+        # Счётчики обработки вывода движка (диагностика парсера): locked_use,
+        # unparsed_quality. Смотрите свойство stats.
+        self._stats: Dict[str, int] = {}
+        # Время последнего flush_history (monotonic) для объединения частых вызовов.
+        self._last_history_flush_ts: float = 0.0
+
+    @property
+    def stats(self) -> Dict[str, int]:
+        """Счётчики обработки вывода движка за жизнь runner'а (копия)."""
+        return dict(self._stats)
+
+    def _remember_output_line(self, line: str):
+        """Запоминает последние строки stdout для диагностики падений."""
+        text = (line or "").strip()
+        if not text:
+            return
+        self._recent_output_lines.append(text)
+
+    def _get_recent_output_tail(self, max_lines: int = 8) -> list:
+        """Возвращает последние строки вывода winws2 для диагностики."""
+        if max_lines <= 0:
+            return []
+        lines = list(self._recent_output_lines)
+        if not lines:
+            return []
+        return lines[-max_lines:]
+
+    def _looks_like_error_output_line(self, line: str) -> bool:
+        """Определяет, похожа ли сырая строка winws2 на ошибку запуска."""
+        text = str(line or "").strip().lower()
+        if not text:
+            return False
+
+        markers = (
+            "error",
+            "fatal",
+            "failed",
+            "invalid",
+            "cannot",
+            "can't",
+            "access denied",
+            "permission",
+            "not found",
+            "unknown option",
+            "winerror",
+            "exception",
+            "ошиб",
+            "не удалось",
+            "не найден",
+            "некоррект",
+        )
+        return any(marker in text for marker in markers)
+
+    def _is_startup_phase(self, window_sec: float = 12.0) -> bool:
+        """Возвращает True в течение первых window_sec секунд после запуска."""
+        if self.last_start_attempt_ts <= 0:
+            return False
+        return (time.monotonic() - self.last_start_attempt_ts) <= window_sec
+
+    def _get_config_preview_lines(self, config_path: str, max_lines: int = 6) -> list:
+        """Возвращает короткий preview активного конфига запуска."""
+        path = str(config_path or "").strip()
+        if not path or max_lines <= 0:
+            return []
+
+        if not os.path.exists(path):
+            return [f"Конфиг не найден: {path}"]
+
+        preview = []
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for index, raw in enumerate(fh, start=1):
+                    line = str(raw or "").strip()
+                    if not line or line.startswith("#") or line.startswith(";"):
+                        continue
+
+                    if len(line) > 220:
+                        line = line[:220] + " ..."
+
+                    preview.append(f"  L{index}: {line}")
+                    if len(preview) >= max_lines:
+                        break
+        except Exception as e:
+            return [f"Не удалось прочитать конфиг: {e}"]
+
+        return preview
+
+    def _build_startup_diagnostics(self, exit_code: Optional[int], uptime_sec: float) -> list:
+        """Собирает подробные диагностические строки по падению старта."""
+        lines = []
+
+        if exit_code is not None:
+            lines.append(f"{ENGINE_WINWS2} завершился с кодом {exit_code} через {uptime_sec:.1f}с")
+
+        if exit_code == 87:
+            lines.append("Код 87 (ERROR_INVALID_PARAMETER): вероятна ошибка параметра в конфиге или командной строке")
+
+        if self.last_launch_config_path:
+            lines.append(f"Конфиг запуска: {self.last_launch_config_path}")
+            preview = self._get_config_preview_lines(self.last_launch_config_path, 6)
+            if preview:
+                lines.append("Фрагмент конфига:")
+                lines.extend(preview)
+
+        if self.last_launch_command:
+            cmd_preview = " ".join(self.last_launch_command)
+            if len(cmd_preview) > 500:
+                cmd_preview = cmd_preview[:500] + " ..."
+            lines.append(f"Команда: {cmd_preview}")
+
+        lines.append(f"Рабочая папка: {self.zapret_path}")
+
+        tail = self._get_recent_output_tail(8)
+        if tail:
+            lines.append(f"Последние строки {ENGINE_WINWS2}:")
+            for line in tail:
+                clean = str(line).strip()
+                if len(clean) > 300:
+                    clean = clean[:300] + " ..."
+                lines.append(f"  • {clean}")
+        else:
+            lines.append(f"{ENGINE_WINWS2} не успел вывести диагностические строки в stdout")
+
+        if self.current_log_id:
+            lines.append(f"Лог сессии: {self._log_prefix}_{self.current_log_id}.log")
+
+        return lines
+
+    def _emit_startup_diagnostics(self, lines: list):
+        """Пишет расширенную диагностику старта в лог и в callback UI."""
+        if not lines:
+            return
+
+        for line in lines:
+            if not line:
+                continue
+            log(f"[startup-diagnostics] {line}", "INFO")
+            if self.output_callback:
+                self.output_callback(f"[INFO] {line}")
+
+    def _should_ignore_orchestra_host(self, hostname: Optional[str]) -> bool:
+        """Возвращает True для целей, которые оркестратор обязан полностью игнорировать."""
+        return is_orchestra_ignored_target(hostname or "")
+
+    def _should_ignore_orchestra_event(self, event: ParsedEvent) -> bool:
+        """Отбрасывает события для отдельного Telegram Proxy модуля до любой обработки."""
+        host = (getattr(event, "hostname", None) or "").strip()
+        if not self._should_ignore_orchestra_host(host):
+            return False
+
+        signature = f"{getattr(event.event_type, 'value', 'event')}:{host.lower()}"
+        if signature not in self._ignored_runtime_targets_logged:
+            self._ignored_runtime_targets_logged.add(signature)
+            log(f"Оркестратор игнорирует Telegram Proxy цель: {host}", "DEBUG")
+
+        return True
+
+    def _purge_ignored_training_state(self) -> None:
+        """
+        Удаляет старые lock/history/blocked записи для Telegram Proxy.
+
+        Это нужно, чтобы отдельный модуль Telegram не возвращался в обучение
+        из старого состояния после того, как мы объявили его системно игнорируемым.
+        """
+        removed_locked = 0
+        removed_user_locks = 0
+        removed_history = 0
+        removed_blocked = 0
+        removed_user_blocked = 0
+
+        for askey in ASKEY_ALL:
+            locked_dict = self.locked_manager.locked_by_askey[askey]
+            user_locked = self.locked_manager.user_locked_by_askey[askey]
+
+            for hostname in list(locked_dict.keys()):
+                if not self._should_ignore_orchestra_host(hostname):
+                    continue
+                del locked_dict[hostname]
+                remove_orchestra_locked_target(askey, hostname)
+                removed_locked += 1
+
+            for hostname in list(user_locked):
+                if not self._should_ignore_orchestra_host(hostname):
+                    continue
+                user_locked.discard(hostname)
+                remove_orchestra_user_locked(askey, hostname)
+                removed_user_locks += 1
+
+            blocked_dict = self.blocked_manager.blocked_by_askey[askey]
+            user_blocked = self.blocked_manager.user_blocked_by_askey[askey]
+
+            for hostname in list(blocked_dict.keys()):
+                if not self._should_ignore_orchestra_host(hostname):
+                    continue
+                del blocked_dict[hostname]
+                remove_orchestra_user_blocked_target(askey, hostname)
+                removed_blocked += 1
+
+            for hostname in list(user_blocked.keys()):
+                if not self._should_ignore_orchestra_host(hostname):
+                    continue
+                del user_blocked[hostname]
+                remove_orchestra_user_blocked_target(askey, hostname)
+                removed_user_blocked += 1
+
+        for hostname in list(self.locked_manager.strategy_history.keys()):
+            if not self._should_ignore_orchestra_host(hostname):
+                continue
+            del self.locked_manager.strategy_history[hostname]
+            remove_orchestra_history_target(hostname)
+            removed_history += 1
+
+        total_removed = removed_locked + removed_user_locks + removed_history + removed_blocked + removed_user_blocked
+        if total_removed:
+            log(
+                "Очищены данные Telegram Proxy из оркестратора: "
+                f"locked={removed_locked}, user_locked={removed_user_locks}, "
+                f"history={removed_history}, blocked={removed_blocked}, "
+                f"user_blocked={removed_user_blocked}",
+                "INFO",
+            )
+
+    def _forward_startup_raw_output(self, timestamp: str, line: str):
+        """Прокидывает важные сырые строки winws2 в UI во время старта."""
+        text = str(line or "").strip()
+        if not text:
+            return
+
+        signature = " ".join(text.lower().split())
+        if signature in self._startup_forwarded_signatures:
+            return
+
+        self._startup_forwarded_signatures.append(signature)
+        msg = f"[{timestamp}] [WINWS2] {text}"
+        log(f"[{ENGINE_WINWS2} startup] {text}", "INFO")
+        if self.output_callback:
+            self.output_callback(msg)
+
+    def _guess_start_failure_reason(self, exit_code: Optional[int] = None) -> str:
+        """Пытается определить вероятную причину быстрого завершения процесса."""
+        tail = "\n".join(self._recent_output_lines).lower()
+
+        if exit_code == 87:
+            return f"некорректный параметр запуска (проверьте конфиг и параметры {ENGINE_WINWS2})"
+
+        checks = (
+            (("windivert", "filter driver", "wd_filter"), "ошибка WinDivert (драйвер/доступ/занято)"),
+            (("access is denied", "permission denied", "denied"), "недостаточно прав (запуск без администратора)"),
+            (("no such file", "not found", "cannot open", "failed to open"), "не найден файл из конфигурации (lua/bin/lists)"),
+            (("unknown option", "invalid option", "bad option", "invalid argument", "error_invalid_parameter"), "некорректный параметр в конфиге/команде"),
+            (("lua", "syntax error", "runtime error", "stack traceback"), "ошибка Lua-скрипта"),
+        )
+
+        for tokens, reason in checks:
+            if any(token in tail for token in tokens):
+                return reason
+
+        if exit_code == 0:
+            return "процесс завершился сразу после старта"
+        if exit_code is not None:
+            return f"процесс завершился с кодом {exit_code}"
+        return "процесс завершился сразу после запуска"
+
+    def set_keep_debug_file(self, keep: bool):
+        """Сохранять ли debug файл после остановки (для отладки)"""
+        self.keep_debug_file = keep
+        log(f"Debug файл будет {'сохранён' if keep else 'удалён'} после остановки", "DEBUG")
+
+    def set_output_callback(self, callback: Callable[[str], None]):
+        """Callback для получения строк лога"""
+        self.output_callback = callback
+        # Под-менеджеры получают ту же обёртку: их сообщения тоже флашат
+        # накопленный агрегат LOCKED-USE (юзерское действие в логе должно
+        # идти ПОСЛЕ итога «ещё ×N», а не среди подавленных строк).
+        self.blocked_manager.set_output_callback(self._emit)
+        self.locked_manager.set_output_callback(self._emit)
+
+    # --- output_callback: свойство-обёртка ---------------------------------
+    # Все call sites пишут self.output_callback(msg) — getter возвращает
+    # _emit, который сначала флашит агрегат LOCKED-USE. Прямое присваивание
+    # (setter) сохраняет сырой колбэк в _output_cb.
+
+    @property
+    def output_callback(self) -> Callable[[str], None]:
+        return self._emit
+
+    @output_callback.setter
+    def output_callback(self, callback: Optional[Callable[[str], None]]) -> None:
+        self._output_cb = callback
+
+    def has_output_callback(self) -> bool:
+        """True если сырой колбэк установлен (property output_callback теперь
+        всегда возвращает обёртку _emit — None-проверка по геттеру невалидна)."""
+        return self._output_cb is not None
+
+    def _emit(self, message: str) -> None:
+        """Единая точка эмита в UI (LOCKED-USE копится счётчиками, не строками)."""
+        if self._output_cb:
+            self._output_cb(message)
+
+    # --- LOCKED-USE: счётчики → суффикс исхода + heartbeat ------------------
+
+    @staticmethod
+    def _lu_askey(proto: str) -> str:
+        return PROTO_TO_ASKEY.get(proto, proto if proto in ASKEY_ALL else "tls")
+
+    @staticmethod
+    def _lu_tag(askey: str) -> str:
+        if askey in UDP_ASKEYS:
+            return "[UDP]" if askey in ("udp", "unknown") else f"[{askey.upper()}]"
+        return f"[{askey.upper()}]"
+
+    def _lu_evict(self, n: int) -> None:
+        """Выселяет n самых старых ключей (вызывать с удержанием _lu_lock)."""
+        for key in sorted(self._lu_last_seen, key=self._lu_last_seen.get)[:n]:
+            self._lu_counts.pop(key, None)
+            self._lu_last_seen.pop(key, None)
+
+    def _lu_flush_line(self, askey: str, host: str, strategy: str, n: int) -> str:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        return (
+            f"[{timestamp}] {self._lu_tag(askey)} 🔁 лок: {host} = strategy {strategy} ×{n}"
+        )
+
+    def _count_locked_use(self, proto: str, host: str, strategy: str) -> None:
+        """LOCKED-USE событие: только счётчик, строку в лог не эмитим.
+
+        Ленивый heartbeat: раз в _lu_flush_interval_sec показывает ключи, по
+        которым соединения продолжают идти, а исходов нет (сигнал «лок жив»).
+        Отчётанные heartbeat'ом соединения СНОСЯТСЯ со счётчиков — исход
+        потом покажет просто «· лок» без ×N (двойного счёта нет).
+        """
+        key = (self._lu_askey(proto), str(host or "").lower())
+        now = time.monotonic()
+        heartbeat: list[tuple[str, str, str, int]] = []
+        with self._lu_lock:
+            counts = self._lu_counts.setdefault(key, {})
+            counts[str(strategy)] = counts.get(str(strategy), 0) + 1
+            self._lu_last_seen[key] = now
+            if len(self._lu_counts) > self._lu_max_keys:
+                self._lu_evict(len(self._lu_counts) - self._lu_max_keys + 256)
+            if now - self._lu_last_flush >= self._lu_flush_interval_sec:
+                self._lu_last_flush = now
+                # Heartbeat показывает ключи, по которым соединения шли 10–60 c
+                # назад и исходов так и не было (сигнал «лок жив»); у ключей
+                # активного прямо сейчас потока age≈0 — их исход вот-вот придёт.
+                for k, per_strategy in self._lu_counts.items():
+                    age = now - self._lu_last_seen.get(k, 0)
+                    if self._lu_flush_interval_sec <= age < self._lu_active_window_sec:
+                        for strat, n in per_strategy.items():
+                            heartbeat.append((k[0], k[1], strat, n))
+                # сносим отчётанные стратегии (двойного счёта с исходом нет)
+                for askey_k, host_k, strat_k, _n in heartbeat:
+                    per = self._lu_counts.get((askey_k, host_k))
+                    if per is not None:
+                        per.pop(strat_k, None)
+                        if not per:
+                            self._lu_counts.pop((askey_k, host_k), None)
+                            self._lu_last_seen.pop((askey_k, host_k), None)
+            cb = self._output_cb
+        if cb:
+            for askey_k, host_k, strat_k, n in heartbeat:
+                cb(self._lu_flush_line(askey_k, host_k, strat_k, n))
+
+    def _attach_locked_use(self, msg: str, host: str, proto: str, strat) -> str:
+        """Исход (SUCCESS/FAIL) забирает накопленные LOCKED-USE своего ключа.
+
+        Возвращает строку с суффиксом «· лок ×N» (N — соединения этой
+        стратегии с прошлого исхода) или «· лок» без счётчика, если целей
+        не было, но стратегия сейчас залочена. Формат вердикта ДО суффикса
+        не меняется — парковка парсит его regex'ом без якорей.
+        """
+        askey = self._lu_askey(proto)
+        host_key = str(host or "").strip().lower()
+        strat_s = str(strat)
+        with self._lu_lock:
+            key = (askey, host_key)
+            per = self._lu_counts.get(key)
+            n = per.pop(strat_s, 0) if per else 0
+            if per is not None and not per:
+                self._lu_counts.pop(key, None)
+                self._lu_last_seen.pop(key, None)
+            if n == 0:
+                locked_strategy = self.locked_manager.locked_by_askey.get(askey, {}).get(host_key)
+                if locked_strategy != self._safe_int(strat_s):
+                    return msg
+        return f"{msg} · лок ×{n}" if n else f"{msg} · лок"
+
+    @staticmethod
+    def _safe_int(value: str) -> Optional[int]:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _drop_locked_use_for_host(self, host: str, askey: Optional[str] = None) -> None:
+        """Сносит счётчики хоста: UNLOCK/RESET/новый LOCK — stale ×N не должен
+        прилипать к будущему исходу того же (host, strategy) (ревью Mistral)."""
+        host_key = str(host or "").strip().lower()
+        if not host_key:
+            return
+        with self._lu_lock:
+            for key in [
+                k for k in self._lu_counts
+                if k[1] == host_key and (askey is None or k[0] == askey)
+            ]:
+                self._lu_counts.pop(key, None)
+                self._lu_last_seen.pop(key, None)
+
+    def set_lock_callback(self, callback: Callable[[str, int], None]):
+        """Callback при LOCK стратегии (hostname, strategy_num)"""
+        self.lock_callback = callback
+        self.locked_manager.set_lock_callback(callback)
+
+    def set_unlock_callback(self, callback: Callable[[str], None]):
+        """Callback при UNLOCK стратегии (hostname)"""
+        self.unlock_callback = callback
+        self.locked_manager.set_unlock_callback(callback)
+
+    # ==================== LOG ROTATION METHODS ====================
+
+    def _generate_log_id(self) -> str:
+        """
+        Генерирует уникальный ID для лог-файла.
+        Формат: YYYYMMDD_HHMMSS_XXXXXX — timestamp для читаемости + 6 hex-символов
+        uuid4 против коллизий (несколько сессий в одну секунду).
+        """
+        return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+    def _generate_log_path(self, log_id: str) -> str:
+        """Генерирует путь к лог-файлу по ID.
+
+        Префикс — на экземпляр (``orchestra`` / ``orchestra_games``): потоки
+        логов не смешиваются (docs/engine-instances.md §Логи).
+        """
+        return os.path.join(self.logs_path, f"{self._log_prefix}_{log_id}.log")
+
+    def _get_all_orchestra_logs(self) -> List[dict]:
+        """
+        Возвращает список всех лог-файлов оркестратора.
+
+        Returns:
+            Список словарей с информацией о логах, отсортированный по дате (новые первые):
+            [{'id': str, 'path': str, 'size': int, 'created': datetime, 'filename': str}, ...]
+        """
+        logs = []
+        # Только свой поток: у каждого экземпляра свой префикс имени
+        # (orchestra_<name>_*.log), чужие файлы в историю не попадают.
+        pattern = os.path.join(self.logs_path, f"{self._log_prefix}_*.log")
+
+        for filepath in glob.glob(pattern):
+            try:
+                filename = os.path.basename(filepath)
+                # Извлекаем ID из имени файла (<prefix>_<log_id>.log).
+                log_id = filename[len(self._log_prefix) + 1: -len(".log")]
+
+                stat = os.stat(filepath)
+
+                # Парсим дату из ID (первые 15 символов — YYYYMMDD_HHMMSS,
+                # у новых ID дальше ещё hex-суффикс)
+                try:
+                    created = datetime.strptime(log_id[:15], "%Y%m%d_%H%M%S")
+                except ValueError:
+                    created = datetime.fromtimestamp(stat.st_mtime)
+
+                logs.append({
+                    'id': log_id,
+                    'path': filepath,
+                    'filename': filename,
+                    'size': stat.st_size,
+                    'created': created
+                })
+            except Exception as e:
+                log(f"Ошибка чтения лог-файла {filepath}: {e}", "DEBUG")
+
+        # Сортируем по дате создания (новые первые)
+        logs.sort(key=lambda x: x['created'], reverse=True)
+        return logs
+
+    def _remove_log_with_rotated(self, base_path: str) -> bool:
+        """Удаляет лог-файл вместе с его ротациями (.log.1/.log.2).
+
+        Ротированные копии — принадлежность своего базового .log: отдельно в
+        истории логов они не числятся, поэтому удаляются только вместе с ним.
+        """
+        removed = True
+        for path in (base_path, *(f"{base_path}.{n}" for n in range(1, LOG_ROTATIONS_TO_KEEP + 1))):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                removed = False
+                log(f"Ошибка удаления {path}: {e}", "DEBUG")
+        return removed
+
+    def _rotate_debug_log(self) -> None:
+        """Ротация session-лога: .log -> .log.1 -> .log.2 (старейший удаляется).
+
+        Вызывается при превышении MAX_LOG_SIZE_BYTES: вместо обнуления файла
+        история сессии сохраняется в ротациях, запись продолжается в свежий
+        .log (файл к этому моменту закрыт вызывающим кодом).
+        """
+        base = self.debug_log_path
+        if not base:
+            return
+        try:
+            oldest = f"{base}.{LOG_ROTATIONS_TO_KEEP}"
+            if os.path.exists(oldest):
+                os.remove(oldest)
+            # Сдвиг: .log.1 -> .log.2, затем .log -> .log.1.
+            for n in range(LOG_ROTATIONS_TO_KEEP - 1, 0, -1):
+                src = f"{base}.{n}"
+                if os.path.exists(src):
+                    os.replace(src, f"{base}.{n + 1}")
+            os.replace(base, f"{base}.1")
+        except OSError as e:
+            log(f"Не удалось ротировать лог {base}: {e}", "WARNING")
+
+    def _get_log_history_sizes(self) -> dict[str, int]:
+        """Размеры сессий с ротациями, включая ротации без базового файла."""
+        prefix = f"{self._log_prefix}_"
+        suffixes = {"", *(f".{n}" for n in range(1, LOG_ROTATIONS_TO_KEEP + 1))}
+        sizes: dict[str, int] = {}
+        try:
+            with os.scandir(self.logs_path) as entries:
+                for entry in entries:
+                    if not entry.name.startswith(prefix):
+                        continue
+                    log_id, _, suffix = entry.name[len(prefix):].rpartition(".log")
+                    # Именованный поток также совпадает с orchestra_*, но у
+                    # текущего потока после префикса сразу идёт дата сессии.
+                    if not _LOG_SESSION_ID_RE.fullmatch(log_id) or suffix not in suffixes:
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    try:
+                        size = entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue
+                    sizes[log_id] = sizes.get(log_id, 0) + size
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log(f"Ошибка чтения истории логов {self.logs_path}: {e}", "DEBUG")
+            return {}
+        return sizes
+
+    def _cleanup_old_logs(self) -> int:
+        """Оставляет до десяти сессий и до 64 МиБ закрытых логов на поток.
+
+        Базовый лог и его ротации учитываются вместе. Возвращает число
+        удалённых сессий.
+        """
+        active_name = os.path.normcase(os.path.basename(self.debug_log_path or ""))
+        sizes = self._get_log_history_sizes()
+        # При запуске путь будущего активного лога уже известен.
+        retained = int(bool(self.current_log_id or active_name))
+        retained_size = 0
+        deleted = 0
+        for log_id in sorted(sizes, reverse=True):
+            path = self._generate_log_path(log_id)
+            if log_id == self.current_log_id or os.path.normcase(os.path.basename(path)) == active_name:
+                continue
+            size = sizes[log_id]
+            if retained < MAX_ORCHESTRA_LOGS and retained_size + size <= MAX_LOG_HISTORY_BYTES:
+                retained += 1
+                retained_size += size
+                continue
+
+            if self._remove_log_with_rotated(path):
+                deleted += 1
+                log(f"Удалён старый лог: {os.path.basename(path)}", "DEBUG")
+
+        if deleted:
+            log(f"Ротация логов оркестратора: удалено {deleted} сессий", "INFO")
+
+        return deleted
+
+    def get_log_history(self) -> List[dict]:
+        """
+        Возвращает историю логов для UI.
+
+        Returns:
+            Список словарей с информацией о логах (без полного пути)
+        """
+        logs = self._get_all_orchestra_logs()
+        return [{
+            'id': l['id'],
+            'filename': l['filename'],
+            'size': l['size'],
+            'size_str': self._format_size(l['size']),
+            'created': l['created'].strftime("%Y-%m-%d %H:%M:%S"),
+            'is_current': l['id'] == self.current_log_id
+        } for l in logs]
+
+    def _format_size(self, size: int) -> str:
+        """Форматирует размер файла в человекочитаемый вид"""
+        if size < 1024:
+            return f"{size} B"
+        elif size < 1024 * 1024:
+            return f"{size / 1024:.1f} KB"
+        else:
+            return f"{size / (1024 * 1024):.1f} MB"
+
+    def _validated_log_id(self, log_id: str) -> str:
+        """Проверяет log_id из API: безопасные символы и путь внутри каталога логов.
+
+        log_id подставляется в путь к файлу — без проверки им можно выйти за
+        пределы каталога логов (traversal). Нарушение — ValueError("invalid log id"):
+        API-слой мапит его на 400.
+        """
+        text = str(log_id or "").strip()
+        if not text or not _LOG_ID_RE.match(text):
+            raise ValueError("invalid log id")
+        logs_root = os.path.abspath(self.logs_path)
+        log_path = os.path.abspath(self._generate_log_path(text))
+        if not log_path.startswith(logs_root + os.sep):
+            raise ValueError("invalid log id")
+        return text
+
+    def get_log_content(self, log_id: str, max_bytes: int = LOG_VIEW_MAX_BYTES) -> Optional[str]:
+        """
+        Возвращает конец лог-файла по ID (не больше max_bytes).
+
+        Args:
+            log_id: ID лога
+            max_bytes: сколько байт читать с конца файла
+
+        Returns:
+            Содержимое файла или None
+
+        Raises:
+            ValueError: если log_id не проходит проверку (traversal-защита)
+        """
+        log_id = self._validated_log_id(log_id)
+        log_path = self._generate_log_path(log_id)
+        if not os.path.exists(log_path):
+            return None
+
+        try:
+            with open(log_path, 'rb') as f:
+                size = os.fstat(f.fileno()).st_size
+                start = max(0, size - max(0, int(max_bytes)))
+                f.seek(start)
+                data = f.read()
+            if start:
+                # Первая строка обрезана посередине — отбрасываем её.
+                newline = data.find(b"\n")
+                data = data[newline + 1:] if newline >= 0 else b""
+            return data.decode('utf-8', errors='replace')
+        except Exception as e:
+            log(f"Ошибка чтения лога {log_id}: {e}", "DEBUG")
+            return None
+
+    def delete_log(self, log_id: str) -> bool:
+        """
+        Удаляет лог-файл по ID (вместе с его ротациями .log.1/.log.2).
+
+        Args:
+            log_id: ID лога
+
+        Returns:
+            True если удаление успешно
+
+        Raises:
+            ValueError: если log_id не проходит проверку (traversal-защита)
+        """
+        log_id = self._validated_log_id(log_id)
+
+        # Нельзя удалить текущий активный лог
+        if log_id == self.current_log_id and self.is_running():
+            log(f"Нельзя удалить активный лог: {log_id}", "WARNING")
+            return False
+
+        log_path = self._generate_log_path(log_id)
+        if not os.path.exists(log_path):
+            return False
+
+        try:
+            self._remove_log_with_rotated(log_path)
+            log(f"Удалён лог: orchestra_{log_id}.log", "INFO")
+            return True
+        except Exception as e:
+            log(f"Ошибка удаления лога {log_id}: {e}", "ERROR")
+            return False
+
+    def clear_all_logs(self) -> int:
+        """
+        Удаляет все лог-файлы оркестратора (кроме текущего активного).
+
+        Returns:
+            Количество удалённых файлов
+        """
+        logs = self._get_all_orchestra_logs()
+        deleted = 0
+
+        for log_info in logs:
+            # Пропускаем текущий активный лог
+            if log_info['id'] == self.current_log_id and self.is_running():
+                continue
+
+            try:
+                self._remove_log_with_rotated(log_info['path'])
+                deleted += 1
+            except Exception:
+                pass
+
+        if deleted:
+            log(f"Удалено {deleted} лог-файлов оркестратора", "INFO")
+
+        return deleted
+
+    def _create_startup_info(self):
+        """Создает STARTUPINFO для скрытого запуска"""
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags = STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = SW_HIDE
+        return startupinfo
+
+    def load_existing_strategies(self) -> Dict[str, int]:
+        """Загружает ранее сохраненные стратегии и историю из settings.sqlite3."""
+        # Загружаем blocked сначала (нужен для проверки конфликтов в locked)
+        self.blocked_manager.load()
+
+        # Загружаем locked стратегии (включая историю)
+        self.locked_manager.load()
+        self._purge_ignored_training_state()
+
+        # Основной экран оркестратора читает TLS-словарь как краткую сводку.
+        return self.locked_manager.locked_by_askey["tls"]
+
+    @staticmethod
+    def _lua_safe_host(hostname: str) -> str:
+        """Чистый hostname для learned-strategies.lua.
+
+        Квит-парсера (и донорского импорта): ``LOCK [tls] host`` кладёт тег
+        протокола в hostname → в хранилище ключи вида ``[tls] host``. Движок же
+        ищет лок по голому hostkey (SNI), ``slm_normalize_hostkey`` теги не
+        срезает → залоченная стратегия никогда не совпадает и не применяется.
+        Срезаем префикс ``[askey] `` при генерации; внутренние словари
+        приложения (locked_by_askey и пр.) не трогаем — они консистентны
+        между собой.
+        """
+        host = str(hostname or "").strip()
+        if host.startswith("["):
+            end = host.find("]")
+            if end > 1 and host[1:end].isalnum():
+                host = host[end + 1:].strip()
+        return host.replace("\\", "\\\\").replace('"', '\\"').lower()
+
+    def _generate_learned_lua(self) -> Optional[str]:
+        """
+        Генерирует learned-strategies.lua для предзагрузки в strategy-stats.lua.
+        Этот файл хранится по пути /home/privacy/zapret/lua/strategy-stats.lua
+        Вызывает strategy_preload() и strategy_preload_history() для каждого домена.
+
+        Returns:
+            Путь к файлу или None если нет данных
+        """
+        # Проверяем наличие данных по всем askey профилям
+        has_any_locked = any(self.locked_manager.locked_by_askey[askey] for askey in ASKEY_ALL)
+        has_history = bool(self.locked_manager.strategy_history)
+        has_blocked = bool(self.blocked_manager.blocked_strategies)
+        # direct_ok (core/direct.py): цели, для которых direct работает — preload pass (strategy 1)
+        direct_ok = core_direct.get_direct_ok()
+        has_direct_ok = bool(direct_ok)
+
+        if not has_any_locked and not has_history and not has_blocked and not has_direct_ok:
+            return None
+
+        lua_path = os.path.join(self.user_lua_path, "learned-strategies.lua")
+        os.makedirs(self.user_lua_path, exist_ok=True)
+
+        # Собираем статистику по всем askey
+        counts = {askey: len(self.locked_manager.locked_by_askey[askey]) for askey in ASKEY_ALL}
+        total_locked = sum(counts.values())
+        total_history = len(self.locked_manager.strategy_history)
+
+        stats_str = ", ".join(f"{askey.upper()}: {cnt}" for askey, cnt in counts.items() if cnt > 0)
+        log(f"Генерация learned-strategies.lua: {lua_path}", "DEBUG")
+        log(f"  {stats_str or 'пусто'}", "DEBUG")
+
+        try:
+            with open(lua_path, 'w', encoding='utf-8') as f:
+                f.write("-- Auto-generated: preload strategies from settings.sqlite3\n")
+                f.write(f"-- Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"-- {stats_str or 'empty'}, History: {total_history}\n\n")
+
+                # Генерируем blocked стратегии через slm_preload_blocked(askey, hostname, strategies)
+                # Функция slm_is_blocked() теперь определена в strategy-lock-manager.lua
+                # ВАЖНО: blocked применяется ко всем TCP профилям (tls, http, mtproto)
+                blocked_strategies = self.blocked_manager.blocked_strategies
+                if blocked_strategies:
+                    f.write("-- Blocked strategies (default + user-defined)\n")
+                    f.write("-- Function slm_is_blocked() is defined in strategy-lock-manager.lua\n")
+                    f.write("-- Format: slm_preload_blocked(askey, hostname, {strategies})\n")
+                    for hostname, strategies in blocked_strategies.items():
+                        safe_host = self._lua_safe_host(hostname)
+                        strat_set = "{" + ", ".join(str(s) for s in strategies) + "}"
+                        # Применяем blocked ко всем TCP профилям
+                        for tcp_askey in TCP_ASKEYS:
+                            f.write(f'slm_preload_blocked("{tcp_askey}", "{safe_host}", {strat_set})\n')
+                    f.write("\n")
+                else:
+                    f.write("-- No blocked strategies\n\n")
+
+                # Предзагрузка locked стратегий для всех 9 askey профилей
+                blocked_counts = {askey: 0 for askey in ASKEY_ALL}
+                # (askey, safe_host) уже записанных preload-локов: direct_ok-строки
+                # пишутся после локов, а в Lua-мапе последняя запись побеждает —
+                # pass-стратегия 1 перетёрла бы лок той же цели. Не эмитим.
+                locked_preloaded: set = set()
+                for askey in ASKEY_ALL:
+                    for hostname, strategy in self.locked_manager.locked_by_askey[askey].items():
+                        is_user = hostname in self.locked_manager.user_locked_by_askey[askey]
+                        # User locks НЕ пропускаем даже если стратегия заблокирована
+                        if not is_user and self.blocked_manager.is_blocked(hostname, strategy):
+                            blocked_counts[askey] += 1
+                            continue
+                        safe_host = self._lua_safe_host(hostname)
+                        # askey первым параметром: slm_preload_locked(askey, hostname, strategy, is_user)
+                        f.write(f'slm_preload_locked("{askey}", "{safe_host}", {strategy}, {"true" if is_user else "false"})\n')
+                        locked_preloaded.add((askey, safe_host))
+
+                # Direct-OK цели (core/direct.py): baseline-проба прошла — direct для них
+                # работает, оставляем его до следующего FAIL. Strategy 1 = pass в
+                # renumbered circular-конфиге (первая --lua-desync после circular_quality).
+                # Тот же формат preload-строки, что и для locked выше; is_user=false.
+                if direct_ok:
+                    f.write("-- Direct-OK targets (baseline probe ok): keep direct, strategy 1 = pass\n")
+                    direct_locked_skipped = 0
+                    for target in sorted(direct_ok):
+                        entry = direct_ok[target] if isinstance(direct_ok[target], dict) else {}
+                        direct_askey = str(entry.get("askey") or "tls")
+                        safe_host = self._lua_safe_host(target)
+                        if (direct_askey, safe_host) in locked_preloaded:
+                            # Цель уже залочена на стратегию N: pass-строка ниже
+                            # перетёрла бы этот лок (last wins в Lua-мапе).
+                            direct_locked_skipped += 1
+                            continue
+                        f.write(f'slm_preload_locked("{direct_askey}", "{safe_host}", 1, false)\n')
+                    if direct_locked_skipped:
+                        log(f"Direct-OK: пропущено {direct_locked_skipped} целей (уже залочены)", "DEBUG")
+                    f.write("\n")
+
+                # Для доменов с заблокированной s1 из истории, которые НЕ залочены - preload с лучшей стратегией
+                blocked_from_history = 0
+                tls_locked = self.locked_manager.locked_by_askey["tls"]
+                http_locked = self.locked_manager.locked_by_askey["http"]
+                for hostname in self.locked_manager.strategy_history.keys():
+                    # Пропускаем если уже залочен (обработан выше)
+                    if hostname in tls_locked or hostname in http_locked:
+                        continue
+                    # Только для доменов с заблокированной strategy=1
+                    if not self.blocked_manager.is_blocked(hostname, 1):
+                        continue
+                    # Находим лучшую стратегию (исключая strategy=1 и другие заблокированные)
+                    best_strat = self.locked_manager.get_best_strategy_from_history(hostname, exclude_strategy=1)
+                    if not best_strat:
+                        continue
+                    # Дополнительная защита: если стратегия заблокирована — пропускаем
+                    if self.blocked_manager.is_blocked(hostname, best_strat):
+                        continue
+                    safe_host = self._lua_safe_host(hostname)
+                    # askey первым параметром: slm_preload_locked(askey, hostname, strategy)
+                    f.write(f'slm_preload_locked("tls", "{safe_host}", {best_strat})\n')
+                    blocked_from_history += 1
+                if blocked_from_history > 0:
+                    log(f"Добавлено {blocked_from_history} доменов из истории (s1 заблокирована)", "DEBUG")
+
+                # Предзагрузка истории (фильтруем заблокированные стратегии)
+                # TODO: в будущем история может хранить askey для разных протоколов
+                # Пока используем "tls" по умолчанию для всей истории
+                history_skipped = 0
+                for hostname, strategies in self.locked_manager.strategy_history.items():
+                    safe_host = self._lua_safe_host(hostname)
+                    for strat_key, data in strategies.items():
+                        strat_num = int(strat_key) if isinstance(strat_key, str) else strat_key
+                        # Пропускаем заблокированные стратегии
+                        if self.blocked_manager.is_blocked(hostname, strat_num):
+                            history_skipped += 1
+                            continue
+                        s = data.get('successes') or 0
+                        f_count = data.get('failures') or 0
+                        # askey первым параметром: slm_preload_history(askey, hostname, strategy, successes, failures)
+                        f.write(f'slm_preload_history("tls", "{safe_host}", {strat_key}, {s}, {f_count})\n')
+                if history_skipped > 0:
+                    log(f"Пропущено {history_skipped} записей истории (заблокированы)", "DEBUG")
+
+                # Подсчёт статистики
+                total_blocked = sum(blocked_counts.values())
+                actual_locked = total_locked - total_blocked
+                f.write(f'\nDLOG("learned-strategies: loaded {actual_locked} strategies + {total_history} history (blocked: {total_blocked})")\n')
+
+                # Install circular wrapper to apply preloaded strategies
+                f.write('\n-- Install circular wrapper to apply preloaded strategies on first packet\n')
+                f.write('install_circular_wrapper()\n')
+                f.write('DLOG("learned-strategies: wrapper installed, circular=" .. tostring(circular ~= nil) .. ", original=" .. tostring(original_circular ~= nil))\n')
+
+                # Debug: wrap circular again to see why APPLIED doesn't work
+                f.write('\n-- DEBUG: extra wrapper to diagnose APPLIED issue\n')
+                f.write('if circular and working_strategies then\n')
+                f.write('    local _debug_circular = circular\n')
+                f.write('    circular = function(ctx, desync)\n')
+                f.write('        local hostname = standard_hostkey and standard_hostkey(desync) or "?"\n')
+                f.write('        local askey = (desync and desync.arg and desync.arg.key and #desync.arg.key>0) and desync.arg.key or (desync and desync.func_instance or "?")\n')
+                f.write('        local data = working_strategies[hostname]\n')
+                f.write('        if data then\n')
+                f.write('            local expected = get_autostate_key_by_payload and get_autostate_key_by_payload(data.payload_type) or "?"\n')
+                f.write('            DLOG("DEBUG circular: host=" .. hostname .. " askey=" .. askey .. " expected=" .. expected .. " locked=" .. tostring(data.locked) .. " applied=" .. tostring(data.applied))\n')
+                f.write('        end\n')
+                f.write('        return _debug_circular(ctx, desync)\n')
+                f.write('    end\n')
+                f.write('    DLOG("learned-strategies: DEBUG wrapper installed")\n')
+                f.write('end\n')
+
+                # Заблокированные стратегии пропускает сам circular_quality
+                # (combined-detector.lua / strategy-lock-manager.lua зовут
+                # slm_is_blocked(askey, hostname, strategy) по данным
+                # slm_preload_blocked выше). Отдельная обёртка над circular не нужна:
+                # конфиг его не использует, а circular(ctx, desync) возвращает
+                # вердикт, а не номер стратегии.
+
+            block_info = f", заблокировано {total_blocked}" if total_blocked > 0 else ""
+            log(f"Сгенерирован learned-strategies.lua ({total_locked} locked + {total_history} history{block_info})", "DEBUG")
+            return lua_path
+
+        except Exception as e:
+            log(f"Ошибка генерации learned-strategies.lua: {e}", "ERROR")
+            return None
+
+    # REMOVED: _generate_single_numbered_file() - стратегии теперь встроены в circular-config.txt
+    # REMOVED: _generate_numbered_strategies() - стратегии теперь встроены в circular-config.txt
+
+    def _restart_discord_in_background(self) -> bool:
+        """Перезапускает Discord в отдельном потоке; второй, пока идёт первый, не начинается."""
+        running = self._discord_restart_thread
+        if running is not None and running.is_alive():
+            return False
+
+        def _restart() -> None:
+            try:
+                from orch.infra.discord_restart import DiscordRestartService
+
+                DiscordRestartService(
+                    status_callback=lambda text: log(f"Discord: {text}", "INFO"),
+                ).restart_once()
+            except Exception as exc:
+                log(f"Перезапуск Discord не удался: {exc}", "WARNING")
+
+        thread = threading.Thread(target=_restart, name="OrchestraDiscordRestart", daemon=True)
+        self._discord_restart_thread = thread
+        thread.start()
+        return True
+
+    def _maybe_flush_history(self, force: bool = False) -> None:
+        """flush_history с объединением частых вызовов.
+
+        Между вызовами меньше HISTORY_FLUSH_COALESCE_SEC — пропуск: при
+        churn-шторме flush на каждое событие тормозил reader и грозил
+        переполнением stdout-буфера движка. Грязные цели не теряются —
+        менеджер держит их до следующего flush, а на stop() и LOCK-событиях
+        (лок важнее) flush форсируется через force=True.
+        """
+        now = time.monotonic()
+        if not force and (now - self._last_history_flush_ts) < HISTORY_FLUSH_COALESCE_SEC:
+            return
+        self._last_history_flush_ts = now
+        self.locked_manager.flush_history()
+
+    def _remove_auto_locks_for_host(self, host: str, timestamp: str) -> int:
+        """Удаляет auto-локи цели во всех askey профилях (user-локи защищены).
+
+        Общая ветка UNLOCK/AUTO_UNLOCK/RESET: сообщение в UI и unlock_callback —
+        как в прежней UNLOCK-обработке, по одному на askey-профиль.
+        Возвращает количество удалённых профилей.
+        """
+        removed = 0
+
+        # Ищем хост во всех askey профилях и удаляем.
+        # IMPORTANT: do NOT auto-unlock user-locked entries.
+        for ak in ASKEY_ALL:
+            target_dict = self.locked_manager.locked_by_askey[ak]
+            if host not in target_dict:
+                continue
+            try:
+                if self.locked_manager.is_user_locked(host, ak):
+                    # User explicitly pinned this domain; ignore AUTO-UNLOCK/UNLOCK from Lua.
+                    log(f"SKIP auto-unlock: {host} has user lock [{ak.upper()}]", "INFO")
+                    continue
+            except Exception:
+                pass
+
+            del target_dict[host]
+            # Лок снят — накопленные LOCKED-USE хоста невалидны.
+            self._drop_locked_use_for_host(host, ak)
+            removed += 1
+            proto_tag = f"[{ak.upper()}]"
+            port_str = ":443" if ak == "tls" else (":80" if ak == "http" else "")
+            msg = f"[{timestamp}] {proto_tag} 🔓 UNLOCKED: {host}{port_str} - re-learning..."
+            log(msg, "INFO")
+            if self.output_callback:
+                self.output_callback(msg)
+            if self.unlock_callback:
+                self.unlock_callback(host)
+        if removed:
+            self.locked_manager.save()
+        return removed
+
+    def _strip_proto_tag(self, hostname: Optional[str]) -> str:
+        """Срезает префикс '[askey] ' из hostname движка (формат: 'RESET [tls] host')."""
+        host = str(hostname or "").strip()
+        if host.startswith("["):
+            end = host.find("]")
+            if end > 1 and host[1:end].isalnum():
+                host = host[end + 1:].strip()
+        return host
+
+    def _read_output(self):
+        """Поток чтения stdout от winws2 с использованием LogParser"""
+        parser = LogParser()
+        history_save_counter = 0
+        log_line_counter = 0  # Счётчик строк для периодической проверки размера файла
+        # Событие этого запуска: следующий start() создаст новое, и поток
+        # прошлого запуска не сможет взвести чужое.
+        startup_signal = self._startup_signal
+
+        # Открываем файл для записи сырого debug лога (для отправки в техподдержку)
+        log_file = None
+        if self.debug_log_path:
+            try:
+                log_file = open(self.debug_log_path, 'w', encoding='utf-8', buffering=1)  # line buffered
+                log_file.write(f"=== Orchestra Debug Log Started {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+            except Exception as e:
+                log(f"Не удалось открыть лог-файл: {e}", "WARNING")
+
+        if self.running_process and self.running_process.stdout:
+            try:
+                for line in self.running_process.stdout:
+                    if self.stop_event.is_set():
+                        # Остановка: строки больше не разбираем, но канал вывода
+                        # дочитываем до конца. Иначе winws2 упрётся в полный канал,
+                        # повиснет на записи и не услышит команду завершения.
+                        continue
+                    try:
+                        line = line.rstrip()
+                        if not line:
+                            continue
+
+                        timestamp = datetime.now().strftime("%H:%M:%S")
+
+                        self._remember_output_line(line)
+
+                        if not startup_signal.is_set() and _ENGINE_READY_MARKER in line:
+                            self._startup_ready = True
+                            startup_signal.set()
+
+                        # Записываем в debug лог
+                        if log_file:
+                            try:
+                                log_file.write(f"{line}\n")
+                                log_line_counter += 1
+
+                                # Периодически проверяем размер файла
+                                if log_line_counter >= LOG_SIZE_CHECK_INTERVAL:
+                                    log_line_counter = 0
+                                    try:
+                                        log_file.flush()
+                                        file_size = os.path.getsize(self.debug_log_path)
+                                        if file_size > MAX_LOG_SIZE_BYTES:
+                                            # Файл превысил лимит — ротация вместо
+                                            # обнуления: история сессии сохраняется
+                                            # в .log.1/.log.2, пишем в свежий файл.
+                                            log_file.close()
+                                            self._rotate_debug_log()
+                                            log_file = open(self.debug_log_path, 'w', encoding='utf-8', buffering=1)
+                                            log_file.write(f"=== Log rotated at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (exceeded {MAX_LOG_SIZE_BYTES // (1024*1024)} MB) ===\n")
+                                            log(f"Лог-файл оркестратора ротирован (превышен лимит {MAX_LOG_SIZE_BYTES // (1024 * 1024)} МиБ)", "INFO")
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+
+                        # Парсим строку
+                        event = parser.parse_line(line)
+                        if not event:
+                            if self._is_startup_phase() and self._looks_like_error_output_line(line):
+                                self._forward_startup_raw_output(timestamp, line)
+                            else:
+                                # Строка вывода движка, которую парсер не узнал, —
+                                # считаем (диагностика рассинхрона log_parser с Lua),
+                                # но не крашим чтение.
+                                self._stats["unparsed"] = self._stats.get("unparsed", 0) + 1
+                                if line.startswith(_UNPARSED_QUALITY_PREFIXES):
+                                    self._stats["unparsed_quality"] = self._stats.get("unparsed_quality", 0) + 1
+                                    if self._stats["unparsed_quality"] % UNPARSED_QUALITY_LOG_EVERY == 0:
+                                        log(
+                                            f"slm/circular_quality строк не разобрано: "
+                                            f"{self._stats['unparsed_quality']} (последняя: {line[:160]})",
+                                            "DEBUG",
+                                        )
+                                elif self._stats["unparsed"] % UNPARSED_QUALITY_LOG_EVERY == 0:
+                                    log(
+                                        f"Строк вывода движка не разобрано: "
+                                        f"{self._stats['unparsed']} (последняя: {line[:160]})",
+                                        "DEBUG",
+                                    )
+                            continue
+
+                        if self._should_ignore_orchestra_event(event):
+                            continue
+
+                        is_udp = event.l7proto in ("udp", "quic", "stun", "discord", "wireguard", "dht", "unknown")
+
+                        # === LOCK ===
+                        if event.event_type == EventType.LOCK:
+                            # Инстанс без python-обучения (games): состояние
+                            # движка-сайда не трогаем, общий стор не перетираем.
+                            if not self.learning_enabled:
+                                continue
+                            host = event.hostname
+                            strat = event.strategy
+                            proto = event.l7proto or "tls"
+
+                            # Пропускаем заблокированные стратегии
+                            if self.blocked_manager.is_blocked(host, strat):
+                                continue
+
+                            # Маппинг l7proto -> askey
+                            askey = PROTO_TO_ASKEY.get(proto, proto if proto in ASKEY_ALL else "tls")
+
+                            # Пропускаем user locks - их нельзя перезаписать auto-lock
+                            if self.locked_manager.is_user_locked(host, askey):
+                                log(f"SKIP auto-lock: {host} has user lock [{askey.upper()}]", "DEBUG")
+                                continue
+
+                            # Protocol tag and port for UI
+                            if askey in UDP_ASKEYS:
+                                proto_tag = f"[{askey.upper()}]"
+                                port_str = ""
+                            elif askey == "http":
+                                proto_tag = "[HTTP]"
+                                port_str = ":80"
+                            else:
+                                proto_tag = f"[{askey.upper()}]"
+                                port_str = ":443" if askey in TCP_ASKEYS else ""
+
+                            target_dict = self.locked_manager.locked_by_askey[askey]
+                            if host not in target_dict or target_dict[host] != strat:
+                                target_dict[host] = strat
+                                # Смена лока: старые счётчики LOCKED-USE хоста
+                                # невалидны (стратегия другая) — сносим.
+                                self._drop_locked_use_for_host(host, askey)
+                                msg = f"[{timestamp}] {proto_tag} 🔒 LOCKED: {host}{port_str} = strategy {strat}"
+                                log(msg, "INFO")
+                                if self.output_callback:
+                                    self.output_callback(msg)
+                                if self.lock_callback:
+                                    self.lock_callback(host, strat)
+                                self.locked_manager.save()
+                            continue
+
+                        # === UNLOCK / AUTO_UNLOCK ===
+                        # AUTO_UNLOCK (hostname чистый) обрабатываем ТОЧНО как
+                        # UNLOCK: движок сам снял лок, приложение синхронизирует
+                        # состояние (user-локи защищены в общей ветке ниже).
+                        if event.event_type == EventType.UNLOCK or (
+                            _EVENT_AUTO_UNLOCK is not None and event.event_type == _EVENT_AUTO_UNLOCK
+                        ):
+                            if not self.learning_enabled:
+                                continue
+                            host = (event.hostname or "").strip().lower()
+                            if not host:
+                                continue
+                            self._remove_auto_locks_for_host(host, timestamp)
+                            continue
+
+                        # === RESET ===
+                        # Движок сбросил статистику цели: чистим и auto-локи
+                        # приложения (как UNLOCK, user-локи защищены) — иначе
+                        # цель остаётся залоченной без переобучения. RESET без
+                        # host — глобальный сброс всего auto-лок-состояния.
+                        if event.event_type == EventType.RESET:
+                            if not self.learning_enabled:
+                                continue
+                            host = self._strip_proto_tag(event.hostname).lower()
+                            if host:
+                                self._remove_auto_locks_for_host(host, timestamp)
+                                # Статистика сброшена и на стороне движка —
+                                # счётчики успехов цели тоже с нуля, иначе лок
+                                # вернётся после первого же SUCCESS.
+                                success_counts = getattr(self, "_success_counts", None)
+                                if success_counts:
+                                    for key in [k for k in success_counts if k.rsplit(":", 1)[0] == host]:
+                                        del success_counts[key]
+                                msg = f"[{timestamp}] 🔄 RESET: {host} - statistics cleared"
+                            else:
+                                removed = 0
+                                for ak in ASKEY_ALL:
+                                    target_dict = self.locked_manager.locked_by_askey[ak]
+                                    for locked_host in list(target_dict):
+                                        try:
+                                            if self.locked_manager.is_user_locked(locked_host, ak):
+                                                # user-локи глобальный RESET не снимает
+                                                continue
+                                        except Exception:
+                                            pass
+                                        del target_dict[locked_host]
+                                        removed += 1
+                                        if self.unlock_callback:
+                                            self.unlock_callback(locked_host)
+                                if removed:
+                                    self.locked_manager.save()
+                                if hasattr(self, "_success_counts"):
+                                    self._success_counts.clear()
+                                with self._lu_lock:
+                                    self._lu_counts.clear()
+                                    self._lu_last_seen.clear()
+                                msg = f"[{timestamp}] 🔄 RESET: statistics cleared (auto-locks removed: {removed})"
+                            log(msg, "INFO")
+                            if self.output_callback:
+                                self.output_callback(msg)
+                            continue
+
+                        # === LOCKED_USE ===
+                        # Движок применил залоченную стратегию на очередное
+                        # соединение. Строку в лог НЕ эмитим (десятки в секунду
+                        # убивали читабельность): счётчик копится по
+                        # (askey, host, strategy) и приписывается к следующему
+                        # исходу суффиксом «· лок ×N» (см. _count_locked_use).
+                        # hostname парсер берёт из контекста соединения, при
+                        # отсутствии — IP; если и IP нет — «(unknown)».
+                        if _EVENT_LOCKED_USE is not None and event.event_type == _EVENT_LOCKED_USE:
+                            self._stats["locked_use"] = self._stats.get("locked_use", 0) + 1
+                            proto = (event.l7proto or ("udp" if is_udp else "tls")).strip().lower()
+                            shown_host = (event.hostname or event.ip or "").strip() or "(unknown)"
+                            self._count_locked_use(
+                                proto,
+                                shown_host,
+                                str(event.strategy) if event.strategy is not None else "?",
+                            )
+                            continue
+
+                        # === APPLIED ===
+                        if event.event_type == EventType.APPLIED:
+                            host = event.hostname
+                            strat = event.strategy
+                            proto = event.l7proto or "tls"
+                            prev = event.previous_strategy
+
+                            # Protocol tag for APPLIED
+                            if is_udp:
+                                proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
+                            elif proto == "http":
+                                proto_tag = "[HTTP]"
+                            else:
+                                proto_tag = "[TLS]"
+
+                            if prev is None or prev != strat:
+                                if prev is None:
+                                    msg = f"[{timestamp}] {proto_tag} 🎯 APPLIED: {host} = strategy {strat}"
+                                else:
+                                    msg = f"[{timestamp}] {proto_tag} 🔄 APPLIED: {host} {prev} → {strat}"
+                                if self.output_callback:
+                                    self.output_callback(msg)
+                            continue
+
+                        # === SUCCESS (from strategy_quality) ===
+                        if event.event_type == EventType.SUCCESS and event.total is not None:
+                            if not self.learning_enabled:
+                                continue
+                            host = event.hostname
+                            strat = event.strategy
+                            proto = event.l7proto or "tls"
+
+                            if host and strat:
+                                self.locked_manager.increment_history(host, strat, is_success=True)
+                                history_save_counter += 1
+
+                                # Сброс счётчика Discord FAIL при SUCCESS
+                                if "discord" in host.lower() and self.discord_fail_count > 0:
+                                    self.discord_fail_count = 0
+
+                                # Protocol tag for clear identification
+                                if is_udp:
+                                    proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
+                                    port_str = ""
+                                elif proto == "http":
+                                    proto_tag = "[HTTP]"
+                                    port_str = ":80"
+                                else:
+                                    proto_tag = "[TLS]"
+                                    port_str = ":443"
+                                msg = f"[{timestamp}] {proto_tag} ✓ SUCCESS: {host}{port_str} strategy={strat} ({event.successes}/{event.total})"
+                                msg = self._attach_locked_use(msg, host, proto, strat)
+                                if self.output_callback:
+                                    self.output_callback(msg)
+
+                                if history_save_counter >= 5:
+                                    self._maybe_flush_history()
+                                    history_save_counter = 0
+                            continue
+
+                        # === SUCCESS (from std_success_detector) ===
+                        if event.event_type == EventType.SUCCESS:
+                            if not self.learning_enabled:
+                                continue
+                            host = event.hostname
+                            strat = event.strategy
+                            proto = event.l7proto or "tls"
+
+                            if host and strat and not self.blocked_manager.is_blocked(host, strat):
+                                self.locked_manager.increment_history(host, strat, is_success=True)
+                                history_save_counter += 1
+
+                                # Сброс счётчика Discord FAIL при SUCCESS
+                                if "discord" in host.lower() and self.discord_fail_count > 0:
+                                    self.discord_fail_count = 0
+
+                                # Protocol tag for clear identification
+                                if is_udp:
+                                    proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
+                                    port_str = ""
+                                elif proto == "http":
+                                    proto_tag = "[HTTP]"
+                                    port_str = ":80"
+                                else:
+                                    proto_tag = "[TLS]"
+                                    port_str = ":443"
+
+                                # Auto-LOCK после успехов
+                                host_key = f"{host}:{strat}"
+                                if not hasattr(self, '_success_counts'):
+                                    self._success_counts = {}
+                                # Порядок ключей — от давних к свежим; при переполнении
+                                # выбрасываются давно не встречавшиеся цели.
+                                count = self._success_counts.pop(host_key, 0) + 1
+                                self._success_counts[host_key] = count
+                                if len(self._success_counts) > 6000:
+                                    for stale_key in list(self._success_counts)[:3000]:
+                                        del self._success_counts[stale_key]
+
+                                # Порог автолока: config.toml [locks] (или поле,
+                                # выставленное commands.py снаружи).
+                                lock_threshold = self.lock_fails_udp if is_udp else self.lock_fails_tcp
+                                if self._success_counts[host_key] >= lock_threshold:
+                                    # Маппинг l7proto -> askey
+                                    askey = PROTO_TO_ASKEY.get(proto, proto if proto in ASKEY_ALL else "tls")
+
+                                    # Пропускаем user locks - их нельзя перезаписать auto-lock
+                                    if self.locked_manager.is_user_locked(host, askey):
+                                        log(f"SKIP auto-lock: {host} has user lock [{askey.upper()}]", "DEBUG")
+                                    else:
+                                        target_dict = self.locked_manager.locked_by_askey[askey]
+
+                                        if host not in target_dict or target_dict[host] != strat:
+                                            target_dict[host] = strat
+                                            msg = f"[{timestamp}] {proto_tag} 🔒 LOCKED: {host}{port_str} = strategy {strat}"
+                                            log(msg, "INFO")
+                                            if self.output_callback:
+                                                self.output_callback(msg)
+                                            self.locked_manager.save()
+                                            # Лок важнее: история пишется не откладывая.
+                                            self._maybe_flush_history(force=True)
+                                            history_save_counter = 0
+
+                                msg = f"[{timestamp}] {proto_tag} ✓ SUCCESS: {host}{port_str} strategy={strat}"
+                                msg = self._attach_locked_use(msg, host, proto, strat)
+                                if self.output_callback:
+                                    self.output_callback(msg)
+
+                                if history_save_counter >= 5:
+                                    self._maybe_flush_history()
+                                    history_save_counter = 0
+                            continue
+
+                        # === FAIL ===
+                        if event.event_type == EventType.FAIL:
+                            if not self.learning_enabled:
+                                continue
+                            host = event.hostname
+                            strat = event.strategy
+                            proto = event.l7proto or "tls"
+
+                            if host and strat:
+                                self.locked_manager.increment_history(host, strat, is_success=False)
+                                history_save_counter += 1
+
+                                # Protocol tag for clear identification
+                                if is_udp:
+                                    proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
+                                    port_str = ""
+                                elif proto == "http":
+                                    proto_tag = "[HTTP]"
+                                    port_str = ":80"
+                                else:
+                                    proto_tag = "[TLS]"
+                                    port_str = ":443"
+                                msg = f"[{timestamp}] {proto_tag} ✗ FAIL: {host}{port_str} strategy={strat} ({event.successes}/{event.total})"
+                                msg = self._attach_locked_use(msg, host, proto, strat)
+                                if self.output_callback:
+                                    self.output_callback(msg)
+
+                                # Проверяем Discord FAIL для авторестарта Discord (с подсчётом фейлов)
+                                if self.auto_restart_on_discord_fail and "discord" in host.lower():
+                                    self.discord_fail_count += 1
+                                    log(f"Discord FAIL #{self.discord_fail_count}/{self.discord_fails_threshold} ({host})", "DEBUG")
+                                    if self.discord_fail_count >= self.discord_fails_threshold:
+                                        log(f"🔄 Достигнут порог Discord FAIL ({self.discord_fail_count}), перезапускаю Discord...", "WARNING")
+                                        if self.output_callback:
+                                            self.output_callback(f"[{timestamp}] ⚠️ Discord FAIL x{self.discord_fail_count} - перезапуск Discord...")
+                                        self._restart_discord_in_background()
+                                        self.discord_fail_count = 0  # Сброс после рестарта
+
+                                if history_save_counter >= 5:
+                                    self._maybe_flush_history()
+                                    history_save_counter = 0
+                            continue
+
+                        # === ROTATE ===
+                        if event.event_type == EventType.ROTATE:
+                            host = event.hostname or parser.current_host
+                            proto = event.l7proto or "tls"
+                            # Protocol tag for rotate
+                            if is_udp:
+                                proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
+                            elif proto == "http":
+                                proto_tag = "[HTTP]"
+                            else:
+                                proto_tag = "[TLS]"
+                            msg = f"[{timestamp}] {proto_tag} 🔄 Strategy rotated to {event.strategy}"
+                            if host:
+                                msg += f" ({host})"
+                            if self.output_callback:
+                                self.output_callback(msg)
+                            continue
+
+                        # === RST ===
+                        if event.event_type == EventType.RST:
+                            host = event.hostname
+                            strat = event.strategy
+                            proto = event.l7proto or "tls"
+                            # Protocol tag for RST
+                            if is_udp:
+                                proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
+                                port_str = ""
+                            elif proto == "http":
+                                proto_tag = "[HTTP]"
+                                port_str = ":80"
+                            else:
+                                proto_tag = "[TLS]"
+                                port_str = ":443"
+
+                            if host and strat:
+                                msg = f"[{timestamp}] {proto_tag} ⚡ RST detected: {host}{port_str} strategy={strat}"
+                            elif host:
+                                msg = f"[{timestamp}] {proto_tag} ⚡ RST detected: {host}{port_str}"
+                            else:
+                                msg = f"[{timestamp}] {proto_tag} ⚡ RST detected - DPI block"
+                            if self.output_callback:
+                                self.output_callback(msg)
+                            continue
+
+                        # === HISTORY ===
+                        if event.event_type == EventType.HISTORY:
+                            if not self.learning_enabled:
+                                continue
+                            self.locked_manager.update_history(event.hostname, event.strategy, event.successes, event.failures)
+                            # Не спамим UI историей - данные и так сохраняются
+                            # msg = f"[{timestamp}] HISTORY: {event.hostname} strat={event.strategy} ({event.successes}✓/{event.failures}✗) = {event.rate}%"
+                            # if self.output_callback:
+                            #     self.output_callback(msg)
+                            # В базу пишет сам менеджер: изменившиеся цели раз в
+                            # HISTORY_FLUSH_INTERVAL_SECONDS и всю историю при остановке.
+                            # Полная запись на каждую строку HISTORY (при старте их
+                            # тысячи) пересобирала весь документ настроек.
+                            continue
+
+                        # === PRELOADED ===
+                        if event.event_type == EventType.PRELOADED:
+                            proto_str = f" [{event.l7proto}]" if event.l7proto else ""
+                            msg = f"[{timestamp}] PRELOADED: {event.hostname} = strategy {event.strategy}{proto_str}"
+                            if self.output_callback:
+                                self.output_callback(msg)
+                            continue
+                    except Exception as line_error:
+                        # Одна непонятная строка не должна останавливать чтение:
+                        # без читателя канал вывода заполнится и winws2 встанет.
+                        log(f"Orchestra: строка вывода не разобрана: {line_error}", "DEBUG")
+
+            except Exception as e:
+                import traceback
+                log(f"Read output error: {e}", "DEBUG")
+                log(f"Traceback: {traceback.format_exc()}", "DEBUG")
+            finally:
+                # Вывод закончился — процесс завершается. Будим start(), если
+                # он ещё ждёт подтверждения запуска.
+                startup_signal.set()
+                # Счётчики LOCKED-USE переживать остановку не должны: их
+                # исходы уже не придут (движок мёртв), а новый запуск начнёт
+                # с чистого состояния.
+                with self._lu_lock:
+                    self._lu_counts.clear()
+                    self._lu_last_seen.clear()
+                # Закрываем лог-файл
+                if log_file:
+                    try:
+                        log_file.write(f"=== Orchestra Debug Log Ended {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                        log_file.close()
+                    except Exception:
+                        pass
+                # Сохраняем историю при завершении (только если обучение наше:
+                # у инстанса без обучения стор общий с «общим» движком и его
+                # устаревший снапшот перетёр бы свежие локи).
+                if self.learning_enabled and self.locked_manager.strategy_history:
+                    self.locked_manager.save_history()
+
+                # Диагностика неожиданного завершения процесса
+                process = self.running_process
+                if process and not self.stop_event.is_set():
+                    try:
+                        exit_code = process.poll()
+                    except Exception:
+                        exit_code = None
+
+                    if exit_code is not None:
+                        uptime_sec = 0.0
+                        if self.last_start_attempt_ts > 0:
+                            uptime_sec = max(0.0, time.monotonic() - self.last_start_attempt_ts)
+
+                        reason = self._guess_start_failure_reason(exit_code)
+                        diagnostics = self._build_startup_diagnostics(exit_code, uptime_sec)
+                        self.last_exit_info = {
+                            "exit_code": int(exit_code),
+                            "uptime_sec": round(uptime_sec, 2),
+                            "reason": reason,
+                            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "config_path": self.last_launch_config_path,
+                            "command": list(self.last_launch_command),
+                            "recent_output": self._get_recent_output_tail(8),
+                        }
+
+                        message = (
+                            f"Оркестратор завершился (код: {exit_code}, аптайм: {uptime_sec:.1f}с). "
+                            f"Причина: {reason}"
+                        )
+                        log(message, "❌ ERROR")
+                        if self.output_callback:
+                            self.output_callback(f"[❌ ERROR] {message}")
+
+                        self._emit_startup_diagnostics(diagnostics)
+
+                        if uptime_sec < 3.0:
+                            self.last_start_error = message
+
+    def prepare(self) -> bool:
+        """
+        Проверяет наличие всех необходимых файлов.
+
+        Returns:
+            True если все файлы на месте
+        """
+        # Проверяем winws2.exe
+        if not os.path.exists(self.winws_exe):
+            log(f"{EXE_NAME_WINWS2} не найден: {self.winws_exe}", "ERROR")
+            return False
+
+        # Проверяем Lua файлы
+        required_lua_files = [
+            "zapret-lib.lua",
+            "zapret-antidpi.lua",
+            "zapret-auto.lua",
+            "silent-drop-detector.lua",
+            "strategy-stats.lua",
+            "combined-detector.lua",
+        ]
+
+        missing = []
+        for lua_file in required_lua_files:
+            path = os.path.join(self.lua_path, lua_file)
+            if not os.path.exists(path):
+                missing.append(lua_file)
+
+        if missing:
+            log(f"Отсутствуют Lua файлы: {', '.join(missing)}", "ERROR")
+            return False
+
+        if not os.path.exists(self.config_path):
+            log(f"Конфиг не найден: {self.config_path}", "ERROR")
+            return False
+
+        # [process_rules]: exclude-файл должен существовать до старта движка
+        # (он подан как --ipset-exclude), иначе winws2 ругается на отсутствующий файл.
+        if get_app_config().process_rules_enabled:
+            try:
+                core_process_rules.ensure_exclude_file()
+            except Exception as e:
+                log(f"Не удалось подготовить exclude-endpoints.ipset: {e}", "WARNING")
+
+        # Генерируем whitelist.txt (динамический - пользователь добавляет домены)
+        self._generate_whitelist_file()
+
+        # [game]/[direct_first]: пользовательский список игровых серверов должен
+        # существовать до генерации lua (его IP идут в ORCH_GAME_IP_RANGES и в
+        # группу "game"). Создание пустого списка с шапкой ничего не ломает:
+        # группы [direct_first] по умолчанию пусты.
+        try:
+            core_game_servers.ensure_file()
+        except Exception as e:
+            log(f"Не удалось подготовить game-servers.ipset: {e}", "WARNING")
+
+        log("Оркестратор готов к запуску", "INFO")
+        log("ℹ️ Оркестратор видит только НОВЫЕ соединения. Для тестирования:", "INFO")
+        log("   • Перезапустите браузер или откройте приватное окно", "INFO")
+        log("   • Очистите кэш (Ctrl+Shift+Del)", "INFO")
+        log("   • Принудительная перезагрузка (Ctrl+F5)", "INFO")
+        return True
+
+    def _learned_lua_config_arg(self, learned_lua: str) -> str:
+        """Путь к learned-strategies.lua в виде значения для @config.
+
+        winws2 запускается с cwd = корень установки, поэтому путь пишется
+        относительно него прямым слешем (как user/lua/whitelist.txt в поставке).
+        Значение экранируется для wordexp, которым winws2 разбирает @config.
+        """
+        path = os.path.abspath(learned_lua)
+        try:
+            rel = os.path.relpath(path, os.path.abspath(self.zapret_path))
+        except ValueError:
+            rel = ""
+        if rel and not rel.startswith(".."):
+            path = rel.replace("\\", "/")
+        return shlex.quote(path)
+
+    def _exclude_ipset_config_arg(self) -> str:
+        """Путь к exclude-endpoints.ipset как значение ``--ipset-exclude``.
+
+        winws2 запускается с cwd = корень зеркала (``self.zapret_path`` =
+        data/engine), а файл лежит в data/lists, поэтому путь пишется
+        относительно корня зеркала прямыми слешами: ``../lists/exclude-endpoints.ipset``
+        (как user/lua/whitelist.txt в поставке). Значение экранируется для
+        wordexp, которым winws2 разбирает @config.
+        """
+        path = os.path.abspath(str(core_process_rules.exclude_file_path()))
+        try:
+            rel = os.path.relpath(path, os.path.abspath(self.zapret_path))
+        except ValueError:
+            # Разные диски (Windows): оставляем абсолютный путь.
+            rel = ""
+        if rel:
+            path = rel
+        return shlex.quote(path.replace("\\", "/"))
+
+    def _write_runtime_config(self, learned_lua: Optional[str]) -> str:
+        """Пишет рабочую копию конфига в user\\lua и возвращает её путь.
+
+        Файл поставки не изменяется. Ошибка чтения или записи пробрасывается:
+        запуск с голой поставкой потерял бы нумерацию стратегий, предзагрузку
+        и отладочный вывод, который разбирает оркестратор.
+
+        Поверх поставки (только при включённых фичах в config.toml):
+        - [priors] enabled — перестановка номеров стратегий основного tls-блока
+          по приорам (priors.permutation_for) и генерация data/lua/group_priors.lua
+          с extra --lua-init после learned-strategies.lua; сам group_priors.lua
+          генерируется и при выключенных приорах, если задана хотя бы одна политика
+          процесса ([process_rules.policies]), группа [direct_first] или включён
+          [game_lock] — иначе ORCH_PID_RULES/ORCH_DF_*/ORCH_GL_* не доехали бы
+          до движка;
+        - [probes] enabled — --wf-raw-filter исключения baseline-портов проб;
+        - [process_rules] enabled — --ipset-exclude=<data/lists/exclude-endpoints.ipset>
+          (относительно корня зеркала: ../lists/exclude-endpoints.ipset) в шапке
+          (профиль 0) и после каждого --new.
+        При выключенных фичах текст конфига идентичен прежнему поведению.
+        """
+        with open(self.config_path, "r", encoding="utf-8", errors="replace") as f:
+            source_content = f.read()
+
+        # Экземпляр движка ([engines]): фильтры WinDivert поставки переписываются
+        # под свой набор портов/направлений/raw-part'ов. Дизъюнктность наборов
+        # уже проверена координатором ДО генерации (core.engine_instances).
+        if self.instance is not None:
+            source_content = apply_instance_filters(source_content, self.instance)
+
+        # Вклейка включённых стратегий каталога — ДО вычисления first_block_count
+        # и strategy_perm: нумерация и пермутация приоров считаются по полному
+        # блоку (новые стратегии получают номера после донорских и дефолтный приор).
+        catalog_applied = False
+        try:
+            from orch.core.strategy_catalog import append_enabled_to_source
+            from orch.infra import storage as _storage
+
+            catalog_entries = _storage.get_strategy_catalog()
+            if catalog_entries:
+                source_content, applied, skipped = append_enabled_to_source(
+                    source_content, catalog_entries
+                )
+                catalog_applied = bool(applied)
+                if applied:
+                    log(
+                        f"Каталог стратегий: вклеено {len(applied)}: {', '.join(applied[:8])}...",
+                        "INFO",
+                    )
+                if skipped:
+                    log(
+                        f"Каталог стратегий: пропущено {len(skipped)} (blob/блок): "
+                        f"{', '.join(skipped[:8])}",
+                        "WARNING",
+                    )
+        except Exception as e:
+            log(f"Каталог стратегий недоступен: {e}", "DEBUG")
+
+        learned_arg = self._learned_lua_config_arg(learned_lua) if learned_lua else None
+
+        cfg = get_app_config()
+        strategy_perm: Optional[Dict[int, int]] = None
+        raw_filter_and: Optional[str] = None
+        extra_lua_init_args: tuple = ()
+        exclude_ipset_args: tuple = ()
+
+        # Каталог может ссылаться на desync-функции из обязательного lua-блока
+        # движка, которого нет в --lua-init поставки circular-config (оркестратор
+        # оригинала эти файлы в circular тоже не грузит — у него каталог работает
+        # только в обычных пресетах). Догружаем недостающие, когда каталог вклеен.
+        if catalog_applied:
+            extra_lua_init_args += tuple(_CATALOG_EXTRA_LUA_ARGS)
+
+        if cfg.process_rules_enabled:
+            exclude_ipset_args = (self._exclude_ipset_config_arg(),)
+
+        if cfg.priors_enabled:
+            # Permutation глобальная по номерам 1..count; считаем count по первому
+            # (основному tls) circular-блоку renumber-результата и применяем её для него.
+            first_block_count = _first_circular_block_strategy_count(
+                renumber_circular_strategies(source_content)
+            )
+            if first_block_count > 0:
+                strategy_perm = core_priors.permutation_for(
+                    askey="tls", count=first_block_count, beta=cfg.priors_beta
+                )
+
+        # group_priors.lua несёт не только приоры, но и политику по процессам
+        # (ORCH_PID_RULES + per-packet хук, docs/process-attribution.md §2) и
+        # direct-first по периоду (ORCH_DF_* + хук, docs/probe-driven-learning.md
+        # §5), и групповой лок группы "game" (ORCH_GL_* + хук, там же, правило
+        # 1). Поэтому файл нужен и при выключенных приорах, если задана хотя бы
+        # одна политика процесса, группа [direct_first] или включён [game_lock].
+        pid_policies: Dict[str, str] = {}
+        try:
+            pid_policies = core_pid_rules.get_policies()
+        except Exception as e:
+            log(f"Политики процессов недоступны: {e}", "DEBUG")
+        direct_first_on = False
+        try:
+            direct_first_on = bool(core_direct_first.is_enabled(cfg))
+        except Exception as e:
+            log(f"direct-first недоступен ({e}), хук не ставим", "DEBUG")
+        game_lock_on = False
+        try:
+            game_lock_on = bool(core_lua_priors.game_lock_enabled(cfg))
+        except Exception as e:
+            log(f"game-lock недоступен ({e}), хук не ставим", "DEBUG")
+        if cfg.priors_enabled or pid_policies or direct_first_on or game_lock_on:
+            try:
+                group_priors_path = str(core_lua_priors.default_group_priors_lua_path())
+                core_lua_priors.generate_group_priors_lua(group_priors_path)
+                extra_lua_init_args += (core_lua_priors.lua_init_arg_for(group_priors_path),)
+            except Exception as e:
+                log(f"Не удалось сгенерировать group_priors.lua: {e}", "WARNING")
+
+        if cfg.probes_enabled:
+            raw_filter_and = build_probe_exclusion_raw_filter(
+                cfg.probes_baseline_port_min, cfg.probes_baseline_port_max
+            )
+
+        runtime_content = build_orchestra_runtime_config(
+            source_content,
+            learned_lua_arg=learned_arg,
+            extra_lua_init_args=extra_lua_init_args,
+            raw_filter_and=raw_filter_and,
+            strategy_perm=strategy_perm,
+            exclude_ipset_args=exclude_ipset_args,
+        )
+
+        os.makedirs(self.user_lua_path, exist_ok=True)
+        with open(self.runtime_config_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(runtime_content)
+        return self.runtime_config_path
+
+    def start(self) -> bool:
+        """
+        Запускает оркестратор.
+
+        Returns:
+            True если запуск успешен
+        """
+        if self.is_running():
+            log("Оркестратор уже запущен", "WARNING")
+            return False
+
+        if not self.prepare():
+            self.last_start_error = "Оркестратор не готов к запуску (проверьте lua/exe/config файлы)"
+            return False
+
+        self.last_start_error = ""
+        self.last_exit_info = None
+        self._recent_output_lines.clear()
+        self.last_start_attempt_ts = 0.0
+        self.last_launch_config_path = ""
+        self.last_launch_command = []
+        self._startup_forwarded_signatures.clear()
+
+        # Загружаем предыдущие стратегии и историю из settings.sqlite3
+        self.load_existing_strategies()
+
+        # Инициализируем счётчики успехов из истории
+        # Для доменов которые уже в locked - не важно (не будет повторного LOCK)
+        # Для доменов в истории но не locked - продолжаем с сохранённого значения
+        self._success_counts = {}
+        for hostname, strategies in self.locked_manager.strategy_history.items():
+            for strat_key, data in strategies.items():
+                successes = data.get('successes') or 0
+                if successes > 0:
+                    host_key = f"{hostname}:{strat_key}"
+                    self._success_counts[host_key] = successes
+
+        # Логируем загруженные данные
+        counts = {askey: len(self.locked_manager.locked_by_askey[askey]) for askey in ASKEY_ALL}
+        total_locked = sum(counts.values())
+        total_history = len(self.locked_manager.strategy_history)
+        if total_locked or total_history:
+            stats_str = ", ".join(f"{askey.upper()}: {cnt}" for askey, cnt in counts.items() if cnt > 0)
+            log(f"Загружено из settings.sqlite3: {stats_str or 'пусто'}, история для {total_history} доменов", "INFO")
+
+        # Генерируем уникальный ID для этой сессии логов
+        self.current_log_id = self._generate_log_id()
+        self.debug_log_path = self._generate_log_path(self.current_log_id)
+        log(f"Создан лог-файл: {self._log_prefix}_{self.current_log_id}.log", "DEBUG")
+
+        # Выполняем ротацию старых логов
+        self._cleanup_old_logs()
+
+        # Сбрасываем stop event
+        self.stop_event.clear()
+        self._startup_signal = threading.Event()
+        self._startup_ready = False
+
+        # Генерируем learned-strategies.lua для предзагрузки в strategy-stats.lua
+        learned_lua = self._generate_learned_lua()
+
+        try:
+            launch_config_path = self._write_runtime_config(learned_lua)
+        except Exception as e:
+            self.last_start_error = f"Не удалось подготовить рабочий конфиг оркестратора: {e}"
+            log(self.last_start_error, "ERROR")
+            return False
+
+        try:
+            # winws2 @file читает опции только из файла: всё остальное в argv
+            # игнорируется. Предзагрузка стратегий (--lua-init) и --debug=1
+            # уже записаны внутрь рабочего конфига.
+            cmd = [self.winws_exe, f"@{launch_config_path}"]
+
+            log_msg = f"Запуск: {EXE_NAME_WINWS2} @{os.path.basename(launch_config_path)}"
+            if total_locked:
+                log_msg += f" ({total_locked} стратегий из settings.sqlite3)"
+            log(log_msg, "INFO")
+            log(f"Командная строка: {' '.join(cmd)}", "DEBUG")
+
+            self.last_launch_config_path = launch_config_path
+            self.last_launch_command = list(cmd)
+
+            self.last_start_attempt_ts = time.monotonic()
+
+            self.running_process = subprocess.Popen(
+                cmd,
+                cwd=self.zapret_path,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                startupinfo=self._create_startup_info(),
+                creationflags=CREATE_NO_WINDOW,
+                # Кодировка задана явно и без исключений: по умолчанию Python
+                # взял бы кодировку системы (cp1251), где байт 0x98 из русских
+                # букв в UTF-8 не декодируется — и чтение вывода обрывалось бы.
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1
+            )
+
+            # Чтение stdout (парсим LOCKED/UNLOCKING для UI)
+            self.output_thread = threading.Thread(target=self._read_output, daemon=True)
+            self.output_thread.start()
+
+            # Подтверждение запуска — строка готовности из вывода winws2.
+            # Ожидание прерывается сразу и при смерти процесса: поток чтения
+            # взводит событие, когда вывод закончился.
+            signaled = self._startup_signal.wait(_STARTUP_READY_TIMEOUT_SEC)
+            if self._startup_ready:
+                # Строка печатается до загрузки Lua-скриптов: если они не
+                # загрузятся, процесс умрёт в этом окне.
+                exited = wait_process_exit(self.running_process, DEFAULT_SETTLE_SECONDS)
+            else:
+                exited = wait_process_exit(
+                    self.running_process,
+                    _PROCESS_STOP_TIMEOUT_SEC if signaled else 0.0,
+                )
+
+            if exited:
+                exit_code = self.running_process.poll()
+                if exit_code is None:
+                    exit_code = -1
+                uptime_sec = max(0.0, time.monotonic() - self.last_start_attempt_ts)
+                reason = self._guess_start_failure_reason(exit_code)
+                diagnostics = self._build_startup_diagnostics(exit_code, uptime_sec)
+                self.last_start_error = (
+                    f"Оркестратор завершился сразу после запуска (код: {exit_code}, "
+                    f"аптайм: {uptime_sec:.1f}с). Причина: {reason}"
+                )
+                self.last_exit_info = {
+                    "exit_code": int(exit_code),
+                    "uptime_sec": round(uptime_sec, 2),
+                    "reason": reason,
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "config_path": self.last_launch_config_path,
+                    "command": list(self.last_launch_command),
+                    "recent_output": self._get_recent_output_tail(8),
+                }
+                log(self.last_start_error, "ERROR")
+                if self.output_callback:
+                    self.output_callback(f"[❌ ERROR] {self.last_start_error}")
+                self._emit_startup_diagnostics(diagnostics)
+                self.running_process = None
+                return False
+
+            if not self._startup_ready:
+                log(
+                    f"winws2 жив, но не сообщил о готовности за {_STARTUP_READY_TIMEOUT_SEC:g} с; "
+                    "считаем запуск оркестратора состоявшимся",
+                    "WARNING",
+                )
+
+            log(f"Оркестратор запущен (PID: {self.running_process.pid})", "INFO")
+
+            if self.output_callback:
+                self.output_callback(f"[INFO] Оркестратор запущен (PID: {self.running_process.pid})")
+                self.output_callback(f"[INFO] Лог сессии: {self.current_log_id}")
+                tls_count = len(self.locked_manager.locked_by_askey["tls"])
+                if tls_count:
+                    self.output_callback(f"[INFO] Загружено {tls_count} TLS стратегий")
+
+            return True
+
+        except Exception as e:
+            self.last_start_error = f"Ошибка запуска оркестратора: {e}"
+            log(self.last_start_error, "ERROR")
+            return False
+
+    def stop(self) -> bool:
+        """
+        Останавливает оркестратор.
+
+        Returns:
+            True если остановка успешна
+        """
+        if not self.is_running():
+            log("Оркестратор не запущен", "DEBUG")
+            return True
+
+        try:
+            self.stop_event.set()
+
+            process = self.running_process
+            if not stop_process(process, timeout=_PROCESS_STOP_TIMEOUT_SEC):
+                log(
+                    f"winws2 оркестратора не завершился за {_PROCESS_STOP_TIMEOUT_SEC:g} с "
+                    f"(PID: {getattr(process, 'pid', '?')})",
+                    "ERROR",
+                )
+                return False
+
+            # Процесс вышел — его вывод закончился, поток чтения дочитывает
+            # остаток и завершается. Дожидаемся его, чтобы следующий запуск
+            # не начался при живом читателе прошлого.
+            reader = self.output_thread
+            if reader is not None and reader is not threading.current_thread():
+                reader.join(timeout=_READER_JOIN_TIMEOUT_SEC)
+
+            # Сохраняем стратегии и историю: форсируем flush отложенных
+            # coalesce'ом целей — при остановке ничего не должно теряться.
+            # Инстанс без обучения (games) в общий стор не пишет вовсе: его
+            # снапшот — чужие для «общего» движка данные (lost update).
+            if self.learning_enabled:
+                self._maybe_flush_history(force=True)
+                # Если у менеджера есть flush (отложенные записи) — вызываем его перед save.
+                flush = getattr(self.locked_manager, "flush", None)
+                (flush or self.locked_manager.save)()
+                self.locked_manager.save()
+                self.locked_manager.save_history()
+
+            # Лог оркестратора всегда сохраняется (для отправки в техподдержку)
+            # Ротация старых логов выполняется при следующем запуске (_cleanup_old_logs)
+
+            tls_saved = len(self.locked_manager.locked_by_askey["tls"])
+            history_saved = len(self.locked_manager.strategy_history)
+            log(f"Оркестратор остановлен. Сохранено {tls_saved} TLS стратегий, история для {history_saved} доменов", "INFO")
+            if self.current_log_id:
+                log(f"Лог сессии сохранён: {self._log_prefix}_{self.current_log_id}.log", "DEBUG")
+
+            if self.output_callback:
+                self.output_callback(f"[INFO] Оркестратор остановлен")
+                if self.current_log_id:
+                    self.output_callback(f"[INFO] Лог сохранён: {self.current_log_id}")
+
+            # Сбрасываем ID текущего лога
+            self.current_log_id = None
+            self.running_process = None
+            return True
+
+        except Exception as e:
+            log(f"Ошибка остановки оркестратора: {e}", "ERROR")
+            return False
+
+    def restart(self) -> bool:
+        """
+        Перезапускает оркестратор (stop + start).
+        Используется после изменения чёрного списка в UI.
+
+        Returns:
+            True если перезапуск успешен
+        """
+        was_running = self.is_running()
+
+        if was_running:
+            log("Перезапуск оркестратора...", "INFO")
+            if self.output_callback:
+                self.output_callback("[INFO] Перезапуск оркестратора...")
+
+            if not self.stop():
+                log("Не удалось остановить оркестратор для перезапуска", "ERROR")
+                return False
+
+        # Паузы между остановкой и запуском нет: stop() вернулся только
+        # после подтверждённого выхода процесса.
+        if not self.start():
+            log("Не удалось запустить оркестратор после остановки", "ERROR")
+            return False
+
+        log("Оркестратор перезапущен", "INFO")
+        return True
+
+    def is_running(self) -> bool:
+        """Проверяет, запущен ли оркестратор"""
+        if self.running_process is None:
+            return False
+        return self.running_process.poll() is None
+
+    def get_pid(self) -> Optional[int]:
+        """Возвращает PID процесса или None"""
+        if self.running_process is not None:
+            return self.running_process.pid
+        return None
+
+    def get_locked_strategies(self) -> Dict[str, int]:
+        """Возвращает словарь TLS locked стратегий {hostname: strategy_num}"""
+        return self.locked_manager.locked_by_askey["tls"].copy()
+
+    def clear_learned_data(self) -> bool:
+        """Очищает данные обучения для переобучения с нуля"""
+        result = self.locked_manager.clear()
+
+        # Удаляем файл learned-strategies.lua чтобы при перезапуске был чистый старт
+        learned_lua = os.path.join(self.user_lua_path, "learned-strategies.lua")
+        if os.path.exists(learned_lua):
+            try:
+                os.remove(learned_lua)
+                log("Удалён файл learned-strategies.lua", "DEBUG")
+            except Exception as e:
+                log(f"Не удалось удалить learned-strategies.lua: {e}", "WARNING")
+
+        # Перезапускаем winws2 чтобы применить сброс (очистить hrec.nstrategy в памяти Lua)
+        if self.is_running():
+            log("Перезапуск оркестратора после сброса обучения...", "INFO")
+            if self.output_callback:
+                self.output_callback("[INFO] Перезапуск оркестратора для применения сброса обучения...")
+            self.restart()
+
+        return result
+
+    def get_learned_data(self) -> dict:
+        """Возвращает данные обучения в формате для UI"""
+        # Загружаем если не загружены
+        tls_locked = self.locked_manager.locked_by_askey["tls"]
+        http_locked = self.locked_manager.locked_by_askey["http"]
+        if not tls_locked and not http_locked:
+            self.load_existing_strategies()
+        return self.locked_manager.get_learned_data()
+
+    # ==================== WHITELIST METHODS ====================
+
+    def load_whitelist(self) -> set:
+        """Загружает whitelist из settings.sqlite3 + добавляет системные домены"""
+        # 1. Очищаем
+        self.user_whitelist = []
+        self.whitelist = set()
+        
+        # 2. Добавляем системные (DEFAULT_WHITELIST_DOMAINS)
+        self.whitelist.update(DEFAULT_WHITELIST_DOMAINS)
+        default_count = len(DEFAULT_WHITELIST_DOMAINS)
+        
+        # 3. Загружаем пользовательские из settings.sqlite3
+        try:
+            self.user_whitelist = list(get_orchestra_whitelist_user_domains())
+            self.whitelist.update(self.user_whitelist)
+            if self.user_whitelist:
+                log(f"Загружен whitelist: {default_count} системных + {len(self.user_whitelist)} пользовательских", "DEBUG")
+            else:
+                log(f"Загружен whitelist: {default_count} системных доменов", "DEBUG")
+        except Exception as e:
+            log(f"Ошибка загрузки whitelist: {e}", "DEBUG")
+        
+        return self.whitelist
+
+    def save_whitelist(self):
+        """Сохраняет пользовательский whitelist в settings.sqlite3."""
+        try:
+            set_orchestra_whitelist_user_domains(list(self.user_whitelist))
+            log(f"Сохранено {len(self.user_whitelist)} пользовательских доменов в whitelist", "DEBUG")
+        except Exception as e:
+            log(f"Ошибка сохранения whitelist: {e}", "ERROR")
+
+    def is_default_whitelist_domain(self, domain: str) -> bool:
+        """Проверяет, является ли домен системным (нельзя удалить)"""
+        return _is_default_whitelist_domain(domain)
+
+    def get_whitelist(self) -> list:
+        """
+        Возвращает полный whitelist (default + user) с пометками о типе.
+        
+        Returns:
+            [{'domain': 'vk.com', 'is_default': True}, ...]
+        """
+        # Загружаем если ещё не загружен
+        if not self.whitelist:
+            self.load_whitelist()
+        
+        result = []
+        for domain in sorted(self.whitelist):
+            result.append({
+                'domain': domain,
+                'is_default': self.is_default_whitelist_domain(domain)
+            })
+        return result
+
+    def add_to_whitelist(self, domain: str) -> bool:
+        """Добавляет домен в пользовательский whitelist"""
+        domain = domain.strip().lower()
+        if not domain:
+            return False
+
+        # Загружаем текущий whitelist если ещё не загружен
+        if not self.whitelist:
+            self.load_whitelist()
+
+        # Проверяем что не в системном списке
+        if self.is_default_whitelist_domain(domain):
+            log(f"Домен {domain} уже в системном whitelist", "DEBUG")
+            return False
+
+        # Проверяем что ещё не добавлен пользователем
+        if domain in self.user_whitelist:
+            log(f"Домен {domain} уже в пользовательском whitelist", "DEBUG")
+            return False
+
+        # Добавляем
+        self.user_whitelist.append(domain)
+        self.whitelist.add(domain)
+        self.save_whitelist()
+        # Регенерируем whitelist.txt и сразу просим запущенный winws2 его перечитать
+        self._generate_whitelist_file()
+        self._reload_running_engine_lists()
+        log(f"Добавлен в whitelist: {domain}", "INFO")
+        return True
+
+    def remove_from_whitelist(self, domain: str) -> bool:
+        """Удаляет домен из пользовательского whitelist"""
+        domain = domain.strip().lower()
+
+        # Загружаем текущий whitelist если ещё не загружен
+        if not self.whitelist:
+            self.load_whitelist()
+
+        # Нельзя удалить системный домен
+        if self.is_default_whitelist_domain(domain):
+            log(f"Нельзя удалить {domain} из системного whitelist", "WARNING")
+            return False
+
+        # Проверяем что домен действительно добавлен пользователем
+        if domain not in self.user_whitelist:
+            log(f"Домен {domain} не найден в пользовательском whitelist", "DEBUG")
+            return False
+
+        # Удаляем
+        self.user_whitelist.remove(domain)
+        self.whitelist.discard(domain)
+        self.save_whitelist()
+        # Регенерируем whitelist.txt и сразу просим запущенный winws2 его перечитать
+        self._generate_whitelist_file()
+        self._reload_running_engine_lists()
+        log(f"Удалён из whitelist: {domain}", "INFO")
+        return True
+
+    def _load_ipset_networks(self):
+        """
+        Загружает ipset подсети для определения игр/сервисов по IP (UDP/QUIC).
+        Читает итоговые ipset-*.txt из текущей схемы lists/base + lists/user -> lists.
+        """
+        if self.ipset_networks:
+            return
+        try:
+            ipset_files = _current_ipset_final_files(LISTS_FOLDER)
+
+            networks: list[tuple[ipaddress._BaseNetwork, str]] = []
+            for path in ipset_files:
+                if not os.path.exists(path):
+                    continue
+                base = os.path.basename(path)
+                label = os.path.splitext(base)[0]
+                if label.startswith("ipset-"):
+                    label = label[len("ipset-"):]
+                try:
+                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            try:
+                                net = ipaddress.ip_network(line, strict=False)
+                                networks.append((net, label))
+                            except ValueError:
+                                continue
+                except Exception as e:
+                    log(f"Ошибка чтения {path}: {e}", "DEBUG")
+
+            self.ipset_networks = networks
+            if networks:
+                log(f"Загружено {len(networks)} ipset подсетей ({len(ipset_files)} файлов)", "DEBUG")
+        except Exception as e:
+            log(f"Ошибка загрузки ipset подсетей: {e}", "DEBUG")
+
+    def _resolve_ipset_label(self, ip: str) -> Optional[str]:
+        """Возвращает имя ipset файла по IP, если найдено соответствие подсети."""
+        if not ip or not self.ipset_networks:
+            return None
+        try:
+            ip_obj = ipaddress.ip_address(ip)
+        except ValueError:
+            return None
+        for net, label in self.ipset_networks:
+            if ip_obj in net:
+                return label
+        return None
+
+    # REMOVED: _write_strategies_from_file() - стратегии теперь встроены в circular-config.txt
+    # REMOVED: _generate_circular_config() - конфиг теперь статический в /home/privacy/zapret/lua/circular-config.txt
+
+    def _reload_running_engine_lists(self) -> None:
+        """Просит запущенный winws2 перечитать whitelist.txt без перезапуска.
+
+        Файл передан движку как ``--hostlist-exclude=user/lua/whitelist.txt``
+        (circular-config.txt), поэтому после его пересборки достаточно
+        сигнала «перечитать списки». Если оркестратор не запущен, делать
+        нечего: при старте движок прочитает свежий файл сам.
+        """
+        if not self.is_running():
+            return
+        try:
+            from orch.infra.winws_engine import reload_own_engine_lists_runtime
+
+            reload_own_engine_lists_runtime()
+        except Exception as e:
+            log(f"Не удалось сообщить winws2 об изменении whitelist: {e}", "DEBUG")
+
+    def _generate_whitelist_file(self) -> bool:
+        """Генерирует файл whitelist.txt для winws2 --hostlist-exclude"""
+        try:
+            # Загружаем whitelist если нужно
+            if not self.whitelist:
+                self.load_whitelist()
+
+            os.makedirs(self.user_lua_path, exist_ok=True)
+            with open(self.whitelist_path, 'w', encoding='utf-8') as f:
+                f.write("# Orchestra whitelist - exclude these domains from DPI bypass\n")
+                f.write("# System domains (built-in) + User domains (from settings.sqlite3)\n\n")
+                for domain in sorted(self.whitelist):
+                    f.write(f"{domain}\n")
+
+            system_count = len(DEFAULT_WHITELIST_DOMAINS)
+            user_count = len(self.user_whitelist)
+            log(f"Сгенерирован whitelist.txt ({system_count} системных + {user_count} пользовательских = {len(self.whitelist)} всего)", "DEBUG")
+            return True
+
+        except Exception as e:
+            log(f"Ошибка генерации whitelist: {e}", "ERROR")
+            return False

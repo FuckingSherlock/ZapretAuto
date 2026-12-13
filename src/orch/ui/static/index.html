@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ZapretAuto</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231e293b'/%3E%3Cpath d='M18.5 3 8 18h6.2l-2.7 11L22 13h-6.4l3-10z' fill='%2338bdf8'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- ============ Топбар ============ -->
+<header class="topbar">
+  <button class="icon-btn" id="btn-burger" title="Свернуть меню">☰</button>
+  <div class="topbar-title">
+    <span class="topbar-name">ZapretAuto</span>
+    <span class="topbar-version" id="app-version">v0.1.0</span>
+  </div>
+  <div class="topbar-right btns-inline">
+    <span class="topbar-version" id="app-update-status" role="status"></span>
+    <a class="btn btn-ghost hidden" id="app-update-link" target="_blank" rel="noopener noreferrer"></a>
+    <button class="btn btn-ghost hidden" id="btn-apply-update" type="button"></button>
+    <button class="btn btn-ghost" id="btn-check-update" type="button" aria-label="Проверить обновления">Проверить обновления</button>
+    <span class="status-pill stopped" id="status-pill"><span class="dot">●</span> Остановлен</span>
+  </div>
+</header>
+
+<div class="layout">
+
+  <!-- ============ Левая навигация ============ -->
+  <nav class="sidebar" id="sidebar">
+    <ul class="nav">
+      <li class="nav-item" data-page="orchestrator">Оркестратор</li>
+    </ul>
+    <div class="nav-group-label">Списки обучения</div>
+    <ul class="nav">
+      <li class="nav-item" data-page="locked">Локи</li>
+      <li class="nav-item" data-page="blocked">Блокировки</li>
+      <li class="nav-item" data-page="whitelist">Whitelist</li>
+    </ul>
+    <div class="nav-group-label">Диагностика</div>
+    <ul class="nav">
+      <li class="nav-item" data-page="ratings">Рейтинги</li>
+      <li class="nav-item" data-page="logs">Логи</li>
+      <li class="nav-item" data-page="probes">Пробы</li>
+    </ul>
+    <div class="nav-group-label">Инструменты</div>
+    <ul class="nav">
+      <li class="nav-item" data-page="strategies">Стратегии</li>
+      <li class="nav-item" data-page="processes">Процессы</li>
+    </ul>
+    <div class="nav-group-label">Настройки</div>
+    <ul class="nav">
+      <li class="nav-item" data-page="settings">Настройки</li>
+    </ul>
+  </nav>
+
+  <!-- ============ Контент ============ -->
+  <main class="content">
+
+    <!-- ========== 1. Оркестратор ========== -->
+    <section class="page" id="page-orchestrator" data-page="orchestrator">
+      <h1 class="page-title">Оркестратор</h1>
+      <p class="page-desc">
+        Автотренировщик стратегий DPI-bypass: движок перехватывает соединения, перебирает стратегии
+        и закрепляет удачные. Наученное состояние хранится и возвращается движку при каждом старте.
+      </p>
+
+      <div class="card" id="orch-status-card">
+        <div class="card-title-row">
+          <div class="card-title">Статус обучения</div>
+          <div class="card-title-right btns-inline">
+            <button class="btn btn-primary" id="btn-engine-toggle">🧠 Запуск</button>
+            <button class="btn" id="btn-relearn" title="Очистить выученное и начать заново">↻ Сбросить обучение</button>
+          </div>
+        </div>
+        <div class="status-diagnosis" id="orch-diagnosis">
+          <span class="diag-ico" id="orch-diag-ico">⏸</span>
+          <span id="orch-diag-text" class="diag-text">IDLE - ожидание соединений</span>
+        </div>
+        <div class="status-meta" id="orch-status-meta"></div>
+        <ul class="status-legend" id="orch-legend">
+          <li data-state="idle"><span class="lg lg-gray">⏸</span> IDLE - ожидание</li>
+          <li data-state="learning"><span class="lg lg-orange">🔄</span> LEARNING - перебор</li>
+          <li data-state="running"><span class="lg lg-green">✅</span> RUNNING - лучшие стратегии</li>
+          <li data-state="unlocked"><span class="lg lg-red">🔓</span> UNLOCKED - переобучение</li>
+        </ul>
+        <div class="status-engines hidden" id="orch-engines">
+          <div class="status-engines-title">Экземпляры движка</div>
+          <div class="engines-rows" id="orch-engines-rows"></div>
+        </div>
+      </div>
+
+      <div class="orch-lower">
+        <div class="card log-card">
+          <div class="card-title-row">
+            <div class="card-title">Лог обучения</div>
+            <div class="card-title-right btns-inline">
+              <span id="orch-log-counter"></span>
+              <button class="btn btn-ghost" id="btn-clear-log" title="Очистить видимый лог">🧹 Очистить</button>
+            </div>
+          </div>
+          <div class="log-view mono" id="orch-log"></div>
+        </div>
+
+        <!-- Колонка справа от лога: фильтры + direct-список (Qt-эталон: _build_filters_panel) -->
+        <div class="orch-side">
+          <div class="card filters-card" id="orch-filters-card">
+          <div class="card-title-row">
+            <div class="card-title">Фильтры</div>
+          </div>
+          <div class="filters-col">
+            <label class="filter-label" for="orch-filter">Домен</label>
+            <div class="filter-domain-row">
+              <input type="text" id="orch-filter" class="input" placeholder="например: youtube.com">
+              <button class="btn btn-ghost" id="orch-filter-clear" title="Сбросить фильтр">✕</button>
+            </div>
+            <div class="filter-label">Статус</div>
+            <span class="chip-toggles" id="log-status-chips" role="group" aria-label="Фильтр по статусу">
+              <button class="chip-toggle" data-filter="status" data-value="success" title="Только успехи">✓ успех</button>
+              <button class="chip-toggle" data-filter="status" data-value="fail" title="Только провалы">✗ провал</button>
+              <button class="chip-toggle" data-filter="locked" title="Только строки с локами">🔒 лок</button>
+            </span>
+            <div class="filter-label">Протокол</div>
+            <span class="chip-toggles" id="log-proto-chips" role="group" aria-label="Фильтр по протоколу">
+              <button class="chip-toggle" data-filter="proto" data-value="tls">TLS</button>
+              <button class="chip-toggle" data-filter="proto" data-value="http">HTTP</button>
+              <button class="chip-toggle" data-filter="proto" data-value="other" title="UDP, QUIC и прочие">UDP/др.</button>
+            </span>
+            <div class="filter-label">Режим совпадения</div>
+            <span class="seg-toggle" id="log-mode-toggle" role="group" aria-label="Режим совпадения фильтров">
+              <button class="seg-btn active" data-mode="any" title="Показывать строки, совпавшие хотя бы с одним активным фильтром">любой</button>
+              <button class="seg-btn" data-mode="all" title="Показывать строки, совпавшие со всеми активными фильтрами">все</button>
+            </span>
+          </div>
+          </div>
+
+          <!-- Direct: цели на прямом проходе (SSE direct_ok + ручные ⚡ из лога) -->
+          <div class="card direct-card" id="orch-direct-card">
+            <div class="card-title-row">
+              <div class="card-title">Direct<span class="direct-count" id="orch-direct-count" title="Целей, для которых прямой проход (baseline-проба) работает"></span></div>
+            </div>
+            <div class="direct-sub">идёт мимо обхода</div>
+            <div class="direct-list" id="orch-direct-list" aria-live="polite"></div>
+            <div class="direct-empty" id="orch-direct-empty">Пока никого: ⚡ в строке лога прогоняет хост напрямую</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 2. Локи ========== -->
+    <section class="page hidden" id="page-locked" data-page="locked">
+      <h1 class="page-title">Локи</h1>
+      <p class="page-desc">Закреплённые стратегии по доменам. Автолоки ставит оркестратор, пользовательские — вручную.</p>
+      <div class="card">
+        <div class="toolbar">
+          <input type="text" id="locked-filter" class="input grow" placeholder="Фильтр по домену…">
+          <select id="locked-askey" class="input"></select>
+          <button class="btn" id="locked-reload">↻</button>
+        </div>
+        <div class="counts-row" id="locked-counts"></div>
+        <div class="table-wrap">
+          <table class="table" id="locked-table">
+            <thead>
+              <tr><th>Домен</th><th>AS</th><th>Стратегия</th><th>Тип</th><th></th></tr>
+            </thead>
+            <tbody id="locked-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">Залочить вручную</div>
+        <div class="form-row">
+          <input type="text" id="locked-new-domain" class="input grow" placeholder="Домен (например: youtube.com)">
+          <select id="locked-new-askey" class="input"></select>
+          <input type="number" id="locked-new-strategy" class="input sm" placeholder="№" min="-1">
+          <button class="btn btn-primary" id="locked-new-apply">🔒 Залочить</button>
+        </div>
+        <p class="hint">Управляющий ключ AS (askey): tls, http, quic, discord, wireguard, mtproto, dns, stun, unknown.</p>
+      </div>
+    </section>
+
+    <!-- ========== 3. Блокировки ========== -->
+    <section class="page hidden" id="page-blocked" data-page="blocked">
+      <h1 class="page-title">Блокировки</h1>
+      <p class="page-desc">Запрещённые стратегии по доменам: оркестратор не будет их выбирать.</p>
+      <div class="card">
+        <div class="toolbar">
+          <input type="text" id="blocked-filter" class="input grow" placeholder="Фильтр по домену…">
+          <button class="btn" id="blocked-reload">↻</button>
+        </div>
+        <div class="counts-row" id="blocked-counts"></div>
+        <div class="table-wrap">
+          <table class="table" id="blocked-table">
+            <thead>
+              <tr><th></th><th>Домен</th><th>Запрещённые стратегии</th><th>Тип</th></tr>
+            </thead>
+            <tbody id="blocked-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">Запретить стратегию</div>
+        <div class="form-row">
+          <input type="text" id="blocked-new-domain" class="input grow" placeholder="Домен (например: youtube.com)">
+          <input type="number" id="blocked-new-strategy" class="input sm" placeholder="№ стратегии" min="0">
+          <button class="btn btn-primary" id="blocked-new-apply">⛔ Запретить</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 4. Whitelist ========== -->
+    <section class="page hidden" id="page-whitelist" data-page="whitelist">
+      <h1 class="page-title">Whitelist</h1>
+      <p class="page-desc">Домены, исключаемые из перехвата. Изменения применяются живому движку через hup-reload, рестарт не нужен.</p>
+      <div class="card">
+        <div class="card-title-row">
+          <div class="card-title">Пользовательский список</div>
+          <div class="card-title-right" id="wl-counts"></div>
+        </div>
+        <div class="form-row">
+          <input type="text" id="wl-new-domain" class="input grow" placeholder="Домен (например: example.com)">
+          <button class="btn btn-primary" id="wl-add">➕ Добавить</button>
+        </div>
+        <ul class="chip-list" id="wl-user-list"></ul>
+        <div class="empty-note hidden" id="wl-user-empty">Список пуст</div>
+        <details class="wl-collapse">
+          <summary>Базовый список (<span id="wl-default-count">0</span>) — только чтение</summary>
+          <ul class="chip-list compact" id="wl-default-list"></ul>
+        </details>
+      </div>
+    </section>
+
+    <!-- ========== 5. Рейтинги ========== -->
+    <section class="page hidden" id="page-ratings" data-page="ratings">
+      <h1 class="page-title">Рейтинги</h1>
+      <p class="page-desc">Успешность стратегий по доменам. Клик по шеврону — детали по стратегиям.</p>
+      <div class="toolbar">
+        <input type="text" id="ratings-filter" class="input grow" placeholder="Фильтр по домену…">
+        <button class="btn" id="ratings-reload">↻ Обновить</button>
+        <button class="btn btn-danger-ghost" id="ratings-clear-all">🗑 Очистить всю историю</button>
+      </div>
+      <div class="counts-row" id="ratings-counts"></div>
+      <div class="card">
+        <div class="table-wrap">
+          <table class="table" id="ratings-table">
+            <thead>
+              <tr><th></th><th>Домен</th><th>Лучшая</th><th class="num">Успехи</th><th class="num">Неудачи</th><th>Успешность</th><th></th></tr>
+            </thead>
+            <tbody id="ratings-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-table-note hidden" id="ratings-empty">История пока пуста — запустите оркестратор.</div>
+      </div>
+    </section>
+
+    <!-- ========== 6. Логи (история) ========== -->
+    <section class="page hidden" id="page-logs" data-page="logs">
+      <h1 class="page-title">Логи</h1>
+      <p class="page-desc">Каждый запуск оркестратора создаёт новый лог с уникальным ID. Старые логи удаляются автоматически.</p>
+      <div class="toolbar">
+        <button class="btn" id="logs-reload">↻ Обновить</button>
+        <button class="btn btn-danger-ghost" id="logs-clear-all">🗑 Очистить все</button>
+      </div>
+      <div id="logs-list" class="cards-col"></div>
+      <div class="empty-note hidden" id="logs-empty">Нет сохранённых логов</div>
+
+      <!-- Просмотр хвоста лога -->
+      <div class="modal-overlay hidden" id="logview-overlay">
+        <div class="modal logview">
+          <div class="modal-title-row">
+            <div class="modal-title" id="logview-title">Лог</div>
+            <button class="icon-btn" id="logview-close">✕</button>
+          </div>
+          <pre class="log-view mono modal-log" id="logview-tail"></pre>
+          <div class="modal-btn-row">
+            <button class="btn" id="logview-close2">Закрыть</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 7. Пробы ========== -->
+    <section class="page hidden" id="page-probes" data-page="probes">
+      <h1 class="page-title">Пробы</h1>
+      <p class="page-desc">
+        Активные пробы целей: <b>baseline</b> — в обход движка (с локальных портов, которые движок не видит),
+        <b>verified</b> — через движок на залоченной стратегии. Сравнение режимов показывает, виноваты ли
+        стратегия/лок или цель реально недоступна.
+      </p>
+
+      <div class="card">
+        <div class="card-title">Статус проб</div>
+        <div class="status-diagnosis" id="probes-status" data-state="idle">
+          <span class="diag-ico" id="probes-status-ico">⏸</span>
+          <span id="probes-status-text" class="diag-text">—</span>
+        </div>
+        <div class="status-meta" id="probes-status-meta"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title-row">
+          <div class="card-title">Результаты проб</div>
+          <div class="card-title-right" id="probes-results-count"></div>
+        </div>
+        <div class="toolbar">
+          <select id="probes-mode-filter" class="input">
+            <option value="">Все режимы</option>
+            <option value="baseline">baseline</option>
+            <option value="verified">verified</option>
+          </select>
+          <button class="btn" id="probes-reload" title="Обновить">↻</button>
+          <button class="btn btn-primary" id="probes-run">▶ Запустить цикл</button>
+        </div>
+        <div class="form-row" id="probe-check-form">
+          <input type="text" id="probe-check-target" class="input grow" placeholder="Ручная проверка цели (например: youtube.com)">
+          <select id="probe-check-mode" class="input">
+            <option value="baseline">baseline</option>
+            <option value="verified">verified</option>
+          </select>
+          <button class="btn btn-primary" id="probe-check-run" title="POST /api/probes/check">⚡ Проверить</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="probes-table">
+            <thead>
+              <tr><th>Время</th><th>Цель</th><th>Режим</th><th>OK</th><th>RTT, мс</th><th>Стратегия</th><th>Деталь</th><th title="Повторная проверка">?</th></tr>
+            </thead>
+            <tbody id="probes-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-note hidden" id="probes-empty">Нет результатов проб</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Сетевой профиль</div>
+        <div class="kv-row"><span class="kv-key">Текущий профиль:</span><code class="mono" id="probes-net-profile">—</code></div>
+        <div class="btn-row">
+          <button class="btn" id="probes-detect-net">🌐 Определить</button>
+        </div>
+        <p class="hint">Профиль определяется по публичному IP (группа IP-диапазонов) и используется для выбора приоров.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-title-row">
+          <div class="card-title">Приоры (топ групп)</div>
+          <div class="card-title-right" id="priors-count"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="priors-table">
+            <thead>
+              <tr><th>Группа</th><th>AS</th><th>Лучшая стратегия</th><th>Score</th></tr>
+            </thead>
+            <tbody id="priors-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-note hidden" id="priors-empty">Приоры пока пусты — появятся после первых проб и соединений</div>
+        <div class="btn-row">
+          <button class="btn btn-danger-ghost" id="priors-reset">🗑 Сбросить приоры</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title-row">
+          <div class="card-title">Запаркованные цели</div>
+          <div class="card-title-right" id="parked-count"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="parked-table">
+            <thead>
+              <tr><th>Цель</th><th>AS</th><th>Fails</th><th>Развенчание</th><th></th></tr>
+            </thead>
+            <tbody id="parked-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-note hidden" id="parked-empty">Нет запаркованных целей</div>
+      </div>
+    </section>
+
+    <!-- ========== 8. Стратегии ========== -->
+    <section class="page hidden" id="page-strategies" data-page="strategies">
+      <h1 class="page-title">Стратегии</h1>
+      <p class="page-desc">
+        Библиотека стратегий из установленного оригинала. Включённые добавляются в конец
+        соответствующего circular-блока при следующем старте движка.
+      </p>
+
+      <div class="card">
+        <div class="card-title">Каталог стратегий</div>
+        <div class="toolbar">
+          <input type="text" id="str-filter" class="input grow" placeholder="Фильтр по имени/ключу...">
+          <button class="btn" id="str-reload" title="Обновить">↻</button>
+          <button class="btn" id="str-import">↻ Импортировать каталог</button>
+        </div>
+        <ul class="chip-list" id="str-counts"></ul>
+        <div class="table-wrap">
+          <table class="table" id="str-table">
+            <thead>
+              <tr><th>Ключ</th><th>Название</th><th>Каталог</th><th>Метка</th><th>Автор</th><th>Вкл</th></tr>
+            </thead>
+            <tbody id="str-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-note hidden" id="str-capped"></div>
+        <div class="empty-note hidden" id="str-empty">Каталог пуст — нажмите «Импортировать каталог»</div>
+      </div>
+    </section>
+
+    <!-- ========== 9. Процессы ========== -->
+    <section class="page hidden" id="page-processes" data-page="processes">
+      <h1 class="page-title">Процессы</h1>
+      <p class="page-desc">
+        Исключение трафика выбранных процессов (VPN/прокси/игры) из обработки движком:
+        резолвер матчит процессы по regex-паттерну и складывает их endpoint'ы в файл исключений
+        (<code class="mono">--ipset-exclude</code>), после чего отправляет движку hup-reload.
+      </p>
+
+      <div class="card" id="pr-status-card">
+        <div class="card-title-row">
+          <div class="card-title">Статус</div>
+          <div class="card-title-right">
+            <button class="btn btn-ghost" id="pr-reload" title="Обновить">↻</button>
+          </div>
+        </div>
+        <div class="status-diagnosis" id="pr-status" data-state="idle">
+          <span class="diag-ico" id="pr-status-ico">⏸</span>
+          <span id="pr-status-text" class="diag-text">—</span>
+        </div>
+        <div class="kv-row"><span class="kv-key">Включено (enabled):</span><span id="pr-st-enabled">—</span></div>
+        <div class="kv-row"><span class="kv-key">Резолвер запущен (running):</span><span id="pr-st-running">—</span></div>
+        <div class="kv-row"><span class="kv-key">Последний тик (last_tick):</span><span class="mono" id="pr-st-last-tick">—</span></div>
+        <div class="kv-row"><span class="kv-key">Исключено IP (excluded_ips):</span><span id="pr-st-excluded">—</span></div>
+        <div class="kv-row"><span class="kv-key">HUP отправлено (hups_sent):</span><span id="pr-st-hups">—</span></div>
+        <div class="kv-row"><span class="kv-key">Файл исключений (exclude_file):</span><code class="mono" id="pr-exclude-file">—</code></div>
+      </div>
+
+      <div class="card" id="pr-rules-card">
+        <div class="card-title-row">
+          <div class="card-title">Правила процессов</div>
+          <div class="card-title-right" id="pr-rules-count"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="pr-rules-table">
+            <thead>
+              <tr><th>Имя</th><th>Pattern (regex по exe)</th><th>Вкл</th><th></th></tr>
+            </thead>
+            <tbody id="pr-rules-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-note hidden" id="pr-rules-empty">Нет правил — добавьте первое ниже</div>
+        <div class="form-row">
+          <input type="text" id="pr-new-name" class="input" placeholder="Имя (например: karing)">
+          <input type="text" id="pr-new-pattern" class="input grow mono" placeholder="Regex, например: (?i)\\karing\.exe$">
+          <label class="check-row"><input type="checkbox" id="pr-new-enabled" checked><span>вкл</span></label>
+          <button class="btn btn-primary" id="pr-add">➕ Добавить</button>
+        </div>
+        <p class="hint">Pattern — регулярное выражение по полному пути исполняемого файла процесса, например <code class="mono">(?i)\\(karing|wireguard)\.exe$</code>.</p>
+        <div class="form-row">
+          <label class="check-row"><input type="checkbox" id="pr-enabled"><span>Включить исключение процессов (enabled)</span></label>
+          <label class="num-row"><span>Интервал резолва, сек (interval_sec):</span>
+            <input type="number" id="pr-interval" class="input sm" min="1" max="3600" step="1">
+          </label>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="pr-save">💾 Сохранить</button>
+          <button class="btn" id="pr-run">▶ Пересчитать</button>
+        </div>
+        <p class="hint">«Сохранить» отправляет PUT /api/process-rules со всеми правилами из таблицы выше. «▶ Пересчитать» — ручной цикл резолва (POST /api/process-rules/run): файл исключений перезаписывается и движку отправляется hup.</p>
+      </div>
+
+      <div class="card" id="pr-endpoints-card">
+        <div class="card-title-row">
+          <div class="card-title">Исключённые endpoint'ы</div>
+          <div class="card-title-right" id="pr-ip-count"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="table" id="pr-matched-table">
+            <thead>
+              <tr><th>Правило</th><th>PID'ы процессов (matched)</th></tr>
+            </thead>
+            <tbody id="pr-matched-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-note hidden" id="pr-matched-empty">Нет процессов, совпавших с правилами</div>
+        <ul class="chip-list" id="pr-ip-list"></ul>
+        <div class="empty-note hidden" id="pr-ip-empty">Список исключённых IP пуст</div>
+        <div class="kv-row"><span class="kv-key">Файл исключений изменён (exclude_file_mtime):</span><span class="mono" id="pr-ip-mtime">—</span></div>
+      </div>
+    </section>
+
+    <!-- ========== 10. Настройки ========== -->
+    <section class="page hidden" id="page-settings" data-page="settings">
+      <h1 class="page-title">Настройки оркестратора</h1>
+      <p class="page-desc">
+        Установка Zapret используется только для чтения. Путь Zapret меняется в config.toml приложения.
+      </p>
+      <div class="card">
+        <div class="card-title">Общее</div>
+        <label class="check-row">
+          <input type="checkbox" id="set-strict">
+          <span>Строгий детектор (strict_detection)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="set-keepdebug">
+          <span>Сохранять debug-файл движка (keep_debug_file)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="set-discord-restart">
+          <span>Авто-рестарт Discord при фейлах</span>
+        </label>
+        <label class="num-row">
+          <span>Порог fails Discord для рестарта:</span>
+          <input type="number" id="set-discord-fails" class="input sm" min="1">
+        </label>
+        <label class="num-row">
+          <span>Успехов до автолока (lock_successes):</span>
+          <input type="number" id="set-lock-successes" class="input sm" min="1">
+        </label>
+        <label class="num-row">
+          <span>Неудач до разблокировки (unlock_fails):</span>
+          <input type="number" id="set-unlock-fails" class="input sm" min="1">
+        </label>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="settings-save">💾 Сохранить</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Пробы и приоры</div>
+        <label class="check-row">
+          <input type="checkbox" id="set-probes-enabled">
+          <span>Включить пробы (probes.enabled)</span>
+        </label>
+        <label class="num-row">
+          <span>Интервал цикла проб, сек (interval_sec):</span>
+          <input type="number" id="set-probes-interval" class="input sm" min="5" max="3600">
+        </label>
+        <label class="num-row">
+          <span>Параллельных проб (concurrency):</span>
+          <input type="number" id="set-probes-concurrency" class="input sm" min="1" max="128">
+        </label>
+        <label class="num-row">
+          <span>Таймаут пробы, сек (timeout_sec):</span>
+          <input type="number" id="set-probes-timeout" class="input sm" min="1" max="60">
+        </label>
+        <label class="num-row">
+          <span>Макс. целей за цикл (max_targets):</span>
+          <input type="number" id="set-probes-max-targets" class="input sm" min="1" max="500">
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="set-priors-enabled">
+          <span>Включить приоры и парковку (priors.enabled)</span>
+        </label>
+        <label class="num-row">
+          <span>Fails подряд до парковки (park_after_fails):</span>
+          <input type="number" id="set-priors-park-fails" class="input sm" min="1" max="999">
+        </label>
+        <label class="num-row">
+          <span>Часов в парковке (park_hours):</span>
+          <input type="number" id="set-priors-park-hours" class="input sm" min="1" max="720">
+        </label>
+        <p class="hint">Секции [probes]/[priors] config.toml: запись через /api/probes/config и /api/settings, сохраняются кнопкой «Сохранить» выше.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Рабочее пространство</div>
+        <div class="kv-row"><span class="kv-key">Установка Zapret (zapret_root):</span><code class="mono" id="set-zapret-root">—</code></div>
+        <div class="kv-row"><span class="kv-key">Сервер API:</span><code class="mono" id="set-hostport">—</code></div>
+        <div class="btn-row">
+          <button class="btn" id="btn-engine-restart" title="Рестарт движка оркестратора">🔁 Рестарт движка</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Зеркало движка</div>
+        <div id="mirror-state" class="kv-row">—</div>
+        <div class="btn-row">
+          <button class="btn" id="btn-mirror-check">🔍 Проверить зеркало</button>
+          <button class="btn" id="btn-import-zg">⬇ Импорт из zapretgui</button>
+        </div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<!-- ============ Модальное подтверждение ============ -->
+<div class="modal-overlay hidden" id="confirm-overlay">
+  <div class="modal">
+    <div class="modal-title" id="confirm-title">Подтверждение</div>
+    <p class="modal-text" id="confirm-text"></p>
+    <div class="modal-btn-row">
+      <button class="btn" id="confirm-cancel">Отмена</button>
+      <button class="btn btn-primary" id="confirm-ok">Подтвердить</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Тосты ============ -->
+<div class="toast-container" id="toast-container"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

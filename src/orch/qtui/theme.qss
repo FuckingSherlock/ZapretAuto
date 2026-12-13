@@ -1,0 +1,459 @@
+/* ============================================================
+   Оркестратор Zapret — тёмная тема Qt (референс src/orch/ui/static/styles.css)
+   Фон #1c1c1e · Сайдбар #202023 · Карточки #252528 · Акцент #4cc2ff
+   Segoe UI 13px · лог/моно: Cascadia Mono / Consolas
+   ============================================================ */
+
+* {
+    outline: none;
+}
+
+QWidget {
+    background: #1c1c1e;
+    color: #e9e9ec;
+    font-family: "Segoe UI", "Segoe UI Variable Text", sans-serif;
+    font-size: 13px;
+}
+
+QToolTip {
+    background: #2d2d31;
+    color: #e9e9ec;
+    border: 1px solid #34343a;
+    padding: 4px 8px;
+}
+
+/* ============ Скролл-обёртки страниц (#pageScroll) ============ */
+
+/* Прозрачный фон: дети-карточки красятся сами; ползунок — в стиле темы.
+   Без этого QScrollArea рисовал бы серый viewport поверх фона окна. */
+QScrollArea#pageScroll {
+    background: transparent;
+    border: none;
+}
+QScrollArea#pageScroll > QWidget > QWidget {
+    background: transparent;
+}
+QScrollArea#pageScroll QScrollBar {
+    background: transparent;
+}
+
+/* ============ Скроллбары ============ */
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 0;
+}
+QScrollBar::handle:vertical {
+    background: #34343a;
+    border-radius: 5px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #4a4a52;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 0;
+}
+QScrollBar::handle:horizontal {
+    background: #34343a;
+    border-radius: 5px;
+    min-width: 24px;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0;
+}
+
+/* ============ Главное окно / топбар ============ */
+
+QMainWindow {
+    background: #1c1c1e;
+}
+
+QFrame#topbar {
+    background: #1f1f22;
+    border: none;
+    border-bottom: 1px solid #2a2a2e;
+}
+
+QLabel#appTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: #e9e9ec;
+}
+
+/* Статус-пилюля движка (топбар и страница «Оркестратор»):
+   селектор по динамическому свойству pillState (repolish на смене). */
+QLabel#statusPill {
+    border-radius: 11px;
+    padding: 3px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#statusPill[pillState="running"] {
+    color: #4ad468;
+    background: rgba(74, 212, 104, 0.14);
+    border: 1px solid rgba(74, 212, 104, 0.35);
+}
+QLabel#statusPill[pillState="stopped"] {
+    color: #f6665e;
+    background: rgba(246, 102, 94, 0.12);
+    border: 1px solid rgba(246, 102, 94, 0.32);
+}
+QLabel#statusPill[pillState="transient"] {
+    color: #f2a53a;
+    background: rgba(242, 165, 58, 0.12);
+    border: 1px solid rgba(242, 165, 58, 0.32);
+}
+
+/* ============ Sidebar-навигация ============ */
+
+QListWidget#sideNav {
+    background: #202023;
+    border: none;
+    border-right: 1px solid #2a2a2e;
+    padding: 8px 0;
+    font-size: 13px;
+}
+
+QListWidget#sideNav::item {
+    color: #9a9aa0;
+    padding: 9px 18px;
+    border-left: 3px solid transparent;
+}
+
+QListWidget#sideNav::item:hover {
+    color: #e9e9ec;
+    background: rgba(255, 255, 255, 0.03);
+}
+
+QListWidget#sideNav::item:selected {
+    color: #4cc2ff;
+    background: rgba(76, 194, 255, 0.14);
+    border-left: 3px solid #4cc2ff;
+}
+
+/* ============ Кнопки ============ */
+
+QPushButton {
+    background: #2d2d31;
+    color: #e9e9ec;
+    border: 1px solid #34343a;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-size: 13px;
+}
+QPushButton:hover {
+    background: #38383d;
+    border-color: #4a4a52;
+}
+QPushButton:pressed {
+    background: #252528;
+}
+QPushButton:disabled {
+    color: #6e6e76;
+    background: #252528;
+    border-color: #2a2a2e;
+}
+
+/* Главная кнопка запуска/остановки движка (топбар и «Оркестратор»):
+   обычное состояние — акцент, stopMode=true (работает, жмём «Остановить») — красная. */
+QPushButton#btnEngineToggle {
+    background: rgba(76, 194, 255, 0.14);
+    color: #4cc2ff;
+    border: 1px solid rgba(76, 194, 255, 0.45);
+    font-weight: 600;
+    padding: 6px 16px;
+}
+QPushButton#btnEngineToggle:hover {
+    background: rgba(76, 194, 255, 0.22);
+}
+QPushButton#btnEngineToggle:pressed {
+    background: rgba(76, 194, 255, 0.10);
+}
+QPushButton#btnEngineToggle:disabled {
+    color: #6e6e76;
+    background: #252528;
+    border-color: #2a2a2e;
+}
+QPushButton#btnEngineToggle[stopMode="true"] {
+    background: rgba(246, 102, 94, 0.14);
+    color: #f6665e;
+    border: 1px solid rgba(246, 102, 94, 0.45);
+}
+QPushButton#btnEngineToggle[stopMode="true"]:hover {
+    background: rgba(246, 102, 94, 0.22);
+}
+
+QPushButton#btnExit {
+    color: #9a9aa0;
+}
+
+/* ============ Заголовки страниц / карточки / чипы ============ */
+
+QLabel#pageTitle {
+    font-size: 18px;
+    font-weight: 600;
+    color: #e9e9ec;
+}
+QLabel#pageDesc {
+    color: #9a9aa0;
+    font-size: 12px;
+}
+QLabel#pageStatus {
+    font-size: 12px;
+    color: #9a9aa0;
+}
+QLabel#hint {
+    color: #93939d;
+    font-size: 12px;
+}
+
+QFrame#card {
+    background: #252528;
+    border: 1px solid #34343a;
+    border-radius: 8px;
+}
+QFrame#card QLabel { /* наследуем фон карточки, а не окна */
+    background: transparent;
+}
+
+QLabel#chip, QLabel#tag {
+    background: #2d2d31;
+    color: #9a9aa0;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 12px;
+}
+QLabel#directOkChip {
+    background: rgba(74, 212, 104, 0.12);
+    color: #4ad468;
+    border: 1px solid rgba(74, 212, 104, 0.35);
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: 12px;
+}
+
+/* Карточка диагноза фазы обучения («Оркестратор»): цветовой хук по phaseState. */
+QFrame[phaseState="idle"] {
+    border-left: 3px solid #8a8a92;
+}
+QFrame[phaseState="learning"] {
+    border-left: 3px solid #f2a53a;
+}
+QFrame[phaseState="running"] {
+    border-left: 3px solid #4ad468;
+}
+QFrame[phaseState="unlocked"] {
+    border-left: 3px solid #f6665e;
+}
+
+/* Легенда фаз: активная — жирная, неактивная — приглушённая. */
+QLabel[legendActive="true"] {
+    color: #e9e9ec;
+    font-weight: 600;
+}
+QLabel[legendActive="false"] {
+    color: #9a9aa0;
+    font-weight: 400;
+}
+
+/* Статусные строки страниц: kind/statusKind (success/error/...) и ok-вердикты. */
+QLabel[kind="empty"], QLabel[statusKind="empty"] {
+    color: #93939d;
+}
+QLabel[statusKind="success"] {
+    color: #4ad468;
+}
+QLabel[statusKind="error"] {
+    color: #f2a53a;
+}
+QLabel[statusKind="info"] {
+    color: #9a9aa0;
+}
+QLabel[state="idle"] {
+    color: #9a9aa0;
+}
+QLabel[state="learning"] {
+    color: #f2a53a;
+}
+QLabel[state="running"] {
+    color: #4ad468;
+}
+QLabel[state="unlocked"] {
+    color: #f6665e;
+}
+QLabel[ok="true"] {
+    color: #4ad468;
+}
+QLabel[ok="false"] {
+    color: #f6665e;
+}
+
+/* Тумблер режима фильтров лога («Оркестратор»): активные фильтры подсвечиваем. */
+QFrame#logModeToggle {
+    background: #2d2d31;
+    border: 1px solid #34343a;
+    border-radius: 6px;
+}
+QFrame#logModeToggle[filtersActive="true"] {
+    border: 1px solid rgba(76, 194, 255, 0.45);
+}
+
+/* ============ Ввод данных ============ */
+
+QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background: #2d2d31;
+    color: #e9e9ec;
+    border: 1px solid #34343a;
+    border-radius: 6px;
+    padding: 5px 8px;
+    selection-background-color: rgba(76, 194, 255, 0.35);
+}
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
+QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border: 1px solid #4cc2ff;
+}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+    color: #6e6e76;
+    background: #252528;
+}
+QLineEdit[error="true"] {
+    border: 1px solid rgba(246, 102, 94, 0.55);
+}
+
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox QAbstractItemView {
+    background: #252528;
+    border: 1px solid #34343a;
+    selection-background-color: rgba(76, 194, 255, 0.14);
+    selection-color: #4cc2ff;
+}
+
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+    background: transparent;
+    border: none;
+    width: 16px;
+}
+
+/* Моноширинный лог: лог обучения, страницы логов/проб. */
+QPlainTextEdit, QTextEdit {
+    font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
+    font-size: 12px;
+}
+
+QCheckBox, QRadioButton {
+    spacing: 8px;
+    color: #e9e9ec;
+}
+QCheckBox:disabled, QRadioButton:disabled {
+    color: #6e6e76;
+}
+QCheckBox::indicator, QRadioButton::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #4a4a52;
+    background: #2d2d31;
+}
+QCheckBox::indicator {
+    border-radius: 3px;
+}
+QRadioButton::indicator {
+    border-radius: 8px;
+}
+QCheckBox::indicator:checked, QRadioButton::indicator:checked {
+    background: #4cc2ff;
+    border: 1px solid #4cc2ff;
+}
+QCheckBox::indicator:disabled {
+    border-color: #2a2a2e;
+    background: #252528;
+}
+
+/* ============ Таблицы / деревья / списки контента ============ */
+
+QTableWidget, QTableView, QTreeWidget, QTreeView, QListWidget {
+    background: #1c1c1e;
+    alternate-background-color: #202024;
+    border: 1px solid #2a2a2e;
+    border-radius: 6px;
+    gridline-color: #2a2a2e;
+    selection-background-color: rgba(76, 194, 255, 0.14);
+    selection-color: #e9e9ec;
+}
+QTableWidget::item, QTreeWidget::item {
+    padding: 4px 6px;
+}
+QHeaderView::section {
+    background: #202023;
+    color: #9a9aa0;
+    border: none;
+    border-bottom: 1px solid #34343a;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+
+/* ============ Меню (трей, контекстные) ============ */
+
+QMenu {
+    background: #252528;
+    border: 1px solid #34343a;
+    border-radius: 8px;
+    padding: 6px;
+}
+QMenu::item {
+    color: #e9e9ec;
+    padding: 7px 24px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background: rgba(76, 194, 255, 0.14);
+    color: #4cc2ff;
+}
+QMenu::item:disabled {
+    color: #6e6e76;
+}
+QMenu::separator {
+    height: 1px;
+    background: #34343a;
+    margin: 5px 4px;
+}
+
+/* ============ Диалоги / статус-бар ============ */
+
+QDialog, QMessageBox {
+    background: #252528;
+}
+QDialog QLabel, QMessageBox QLabel {
+    background: transparent;
+}
+QStatusBar {
+    background: #1f1f22;
+    border-top: 1px solid #2a2a2e;
+    color: #9a9aa0;
+    font-size: 12px;
+}
+QTabWidget::pane {
+    border: 1px solid #2a2a2e;
+    border-radius: 6px;
+}
+QTabBar::tab {
+    background: #202023;
+    color: #9a9aa0;
+    padding: 6px 14px;
+    border: 1px solid #2a2a2e;
+    border-bottom: none;
+}
+QTabBar::tab:selected {
+    color: #4cc2ff;
+    background: #252528;
+}

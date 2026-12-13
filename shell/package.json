@@ -1,0 +1,42 @@
+{
+  "name": "zapretauto-shell",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Electron-оболочка ZapretAuto: окно + трей, грузит веб-UI демона по HTTP",
+  "author": {
+    "name": "Warlock"
+  },
+  "main": "main.cjs",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "electron .",
+    "smoke": "electron . --smoke",
+    "build": "electron-builder --win dir"
+  },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "electronDist": "node_modules/electron/dist",
+    "appId": "dev.zapret.orchestrator",
+    "productName": "ZapretAuto",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "main.cjs",
+      "assets/**"
+    ],
+    "win": {
+      "target": "dir",
+      "electronLanguages": [
+        "ru",
+        "en-US"
+      ],
+      "executableName": "ZapretAuto.UI",
+      "icon": "assets/app.ico",
+      "requestedExecutionLevel": "requireAdministrator"
+    }
+  }
+}
