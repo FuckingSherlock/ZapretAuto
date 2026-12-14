@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -74,3 +75,29 @@ def test_allowlist_is_closed_and_pinned(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="SHA-256"):
         builder.fetch("zapret.tar.gz")
     assert builder.verified(b"data", hashlib.sha256(b"data").hexdigest(), "test") == b"data"
+
+
+def test_packaged_profiles_are_static_and_udp_pass_is_isolated(monkeypatch):
+    from orch.core.runtime_config import build_orchestra_runtime_config
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_engine as builder
+
+    manifest = json.loads((builder.PACKAGING / "engine-resources.json").read_bytes())
+    raw = (builder.PACKAGING / "circular-config.txt").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == builder.PROFILE_SHA256
+    source = raw.decode("utf-8")
+    assert not re.search(r":strategy=\d+|@user/|[A-Za-z]:[\\/]", source)
+    refs = set(re.findall(r"(?:bin|lua|windivert\.filter)/[A-Za-z0-9._-]+", source))
+    assert refs - set(manifest) == {"lua/whitelist.txt"}
+
+    runtime = build_orchestra_runtime_config(source)
+    section = runtime.split(":key=unknown", 1)[1].split("\n--new", 1)[0]
+    ids = []
+    for row in section.splitlines():
+        tags = re.findall(r":strategy=(\d+)", row)
+        if tags:
+            assert len(set(tags)) == 1
+            ids.append(int(tags[0]))
+    assert sorted(ids) == list(range(1, 98))
+    assert re.findall(r"--lua-desync=(\w+):strategy=1\b", section) == ["pass"]

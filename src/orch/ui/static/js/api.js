@@ -33,7 +33,9 @@ export async function api(path, { method = "GET", body = null, params = null, ti
   if (params) {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
-      if (v !== null && v !== undefined && v !== "") qs.set(k, String(v));
+      for (const value of Array.isArray(v) ? v : [v]) {
+        if (value !== null && value !== undefined && value !== "") qs.append(k, String(value));
+      }
     }
     const q = qs.toString();
     if (q) url += (url.includes("?") ? "&" : "?") + q;
@@ -77,7 +79,8 @@ export const getStatus = () => api("/api/status", { timeoutMs: 15000 });
 export const engineStart = () => api("/api/engine/start", { method: "POST" });
 export const engineStop = () => api("/api/engine/stop", { method: "POST" });
 export const engineRestart = () => api("/api/engine/restart", { method: "POST" });
-export const resetLearned = () => api("/api/learned/reset", { method: "POST" });
+export const resetLearned = (order = "keep") =>
+  api("/api/learned/reset", { method: "POST", body: { order } });
 export const importZapretGui = () => api("/api/import/zapretgui", { method: "POST" });
 
 /* ---------------- Экземпляры движка ([engines], docs/engine-instances.md) ---------------- */
@@ -144,8 +147,8 @@ export const removeWhitelist = (domain) =>
 
 /* ---------------- Рейтинги / история ---------------- */
 
-export const getRatings = (limit = 100) =>
-  api("/api/ratings", { params: { limit }, timeoutMs: 15000 });
+export const getRatings = (limit = 100, q = "", include = []) =>
+  api("/api/ratings", { params: { limit, q, include }, timeoutMs: 15000 });
 export const clearHistory = (domain = null) =>
   api("/api/history", { method: "DELETE", body: domain ? { domain } : {} });
 

@@ -493,6 +493,7 @@ local orch_prior_circular_quality = nil
 local function orch_apply_group_prior(desync)
     if not desync or not desync.arg then return end
     local askey = (desync.arg.key and #desync.arg.key > 0) and desync.arg.key or desync.func_instance
+    if ORCH_LEARNING_ORDER and ORCH_LEARNING_ORDER[askey] then return end
     local per_askey = askey and ORCH_GROUP_PRIOR[askey]
     if not per_askey then return end
     if not (standard_hostkey and automate_host_record) then return end

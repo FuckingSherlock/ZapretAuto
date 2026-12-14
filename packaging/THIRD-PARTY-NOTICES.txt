@@ -4,9 +4,13 @@ The original MIT notice is in licenses/ZapretGUI-MIT.txt.
 
 Portable engine in _runtime/engine:
 
-  The Lua files, configuration, binary data, filter files and catalog text
-  are unchanged runtime resources from ZapretGUI 21.1.7.313 (MIT, above).
-  Only entries listed in packaging/engine-resources.json are included.
+  The Lua scripts, binary resources, filter files and catalog text are
+  unchanged resources from ZapretGUI 21.1.7.313 (MIT, above), listed in
+  packaging/engine-resources.json. The file lua/circular-config.txt is
+  modified by ZapretAuto: its profile selection, grouping and ordering
+  use the upstream template, strategy catalogs and built-in presets from
+  ZapretGUI 21.1.7.313 (commit 58bfe19a85eb5dc1685d6197fb5d897a41b4a8d1).
+  The complete modified template is in packaging/circular-config.txt.
   The Windows GUI, installer and its native binaries are not distributed.
 
   winws2.exe: zapret2-fork f01107c385e60de5f6df7512720e11a2ebfc4f6d

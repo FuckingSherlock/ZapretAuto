@@ -99,12 +99,6 @@ def _totals(row: dict) -> tuple[int, int]:
     return ok, fail
 
 
-def _activity(row: dict) -> int:
-    """Активность домена = всего попыток (JS activity())."""
-    ok, fail = _totals(row)
-    return ok + fail
-
-
 def _entry_rate_pct(entry: dict) -> float:
     """JS entryRatePct(): rate может прийти долей (<=1) или процентами."""
     try:
@@ -183,18 +177,15 @@ class _RatingsPage(QWidget):
         self.filter_input.setPlaceholderText("Фильтр по домену…")
         self.btn_reload = QPushButton("↻ Обновить")
         self.btn_reload.clicked.connect(self._reload)
-        self.btn_clear_all = QPushButton("🗑 Очистить всю историю")
-        self.btn_clear_all.clicked.connect(self._clear_all_clicked)
         toolbar.addWidget(self.filter_input, 1)
         toolbar.addWidget(self.btn_reload)
-        toolbar.addWidget(self.btn_clear_all)
         root.addLayout(toolbar)
 
         # Дебаунс фильтра — аналог debounce(render, 200) в js.
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(200)
-        self._filter_timer.timeout.connect(self._render)
+        self._filter_timer.timeout.connect(self._reload)
         self.filter_input.textChanged.connect(
             lambda _text: self._filter_timer.start()
         )
@@ -216,6 +207,7 @@ class _RatingsPage(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(True)
         # Сортировка по клику на заголовок — контрактом стыка (QHeaderView).
+        self._table.horizontalHeader().setSortIndicator(2, Qt.SortOrder.DescendingOrder)
         self._table.setSortingEnabled(True)
         self._table.itemSelectionChanged.connect(self._on_selection_changed)
         root.addWidget(self._table, 1)
@@ -281,12 +273,26 @@ class _RatingsPage(QWidget):
     def _reload(self) -> None:
         """GET /api/ratings?limit=100 → svc.ratings(100)."""
         self._begin_loading()
+        needle = self.filter_input.text().strip()
+        request_id = getattr(self, "_ratings_request_id", 0) + 1
+        self._ratings_request_id = request_id
 
         def op() -> Any:
             svc = get_service()
-            return svc.ratings(_RATINGS_LIMIT)
+            return svc.ratings(_RATINGS_LIMIT, needle) if needle else svc.ratings(_RATINGS_LIMIT)
 
-        self._call_service(op, self._on_ratings_loaded, self._on_error)
+        def current() -> bool:
+            return self._ratings_request_id == request_id and self.filter_input.text().strip() == needle
+
+        def on_done(payload: Any) -> None:
+            if current():
+                self._on_ratings_loaded(payload)
+
+        def on_error(message: str) -> None:
+            if current():
+                self._on_error(message)
+
+        self._call_service(op, on_done, on_error)
 
     def _on_ratings_loaded(self, payload: Any) -> None:
         data = _data_of(payload)
@@ -296,6 +302,8 @@ class _RatingsPage(QWidget):
         if not isinstance(rows, list):
             rows = []
         self._all_rows = [r for r in rows if isinstance(r, dict)]
+        self._ratings_total = data.get("total", len(self._all_rows))
+        self._ratings_matched = data.get("matched", len(self._all_rows))
         self._render()
         self._end_loading()
 
@@ -309,12 +317,11 @@ class _RatingsPage(QWidget):
             for row in self._all_rows
             if not needle or needle in str(row.get("domain", "")).lower()
         ]
-        # Базовый порядок — по активности по убыванию (как sort в js).
-        filtered.sort(key=_activity, reverse=True)
+        filtered.sort(key=lambda row: _totals(row)[0], reverse=True)
 
         self.counts_label.setText(
-            f"Доменов в истории: {len(self._all_rows)}"
-            + (f" · по фильтру: {len(filtered)}" if needle else "")
+            f"Доменов в истории: {getattr(self, "_ratings_total", len(self._all_rows))}"
+            + (f" · по фильтру: {getattr(self, "_ratings_matched", len(filtered))}" if needle else "")
         )
         self.empty_note.setVisible(not filtered)
 
@@ -472,30 +479,6 @@ class _RatingsPage(QWidget):
             # Аналог js: expanded.delete(domain) + toast + reload.
             self._selected_domain = None
             self._set_status(f"История {domain} очищена")
-            self._reload()
-
-        self._call_service(op, on_done, self._on_error)
-
-    def _clear_all_clicked(self) -> None:
-        """DELETE /api/history {} — деструктивное, с confirm."""
-        answer = QMessageBox.question(
-            self,
-            "Очистить всю историю?",
-            "Вся история обучения будет удалена. Рейтинги обнулятся.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        def op() -> Any:
-            svc = get_service()
-            return svc.history_clear({})
-
-        def on_done(_payload: Any) -> None:
-            # Аналог js: expanded.clear() + toast + reload.
-            self._selected_domain = None
-            self._set_status("История очищена")
             self._reload()
 
         self._call_service(op, on_done, self._on_error)

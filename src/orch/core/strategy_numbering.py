@@ -1,9 +1,33 @@
 import re
+from collections.abc import Iterator
 
 
 _STRATEGY_TAG_RE = re.compile(r":strategy=\d+")
 _STRATEGY_NUM_RE = re.compile(r":strategy=(\d+)")
 _CIRCULAR_RE = re.compile(r"^--lua-desync=(?:circular|circular_quality)(?::|$)", re.IGNORECASE)
+_UNKNOWN_UDP_RE = re.compile(r"^--lua-desync=circular_quality(?::[^:\s]+)*:key=unknown(?=:|$)", re.IGNORECASE)
+
+
+def _unknown_udp_plans(lines: list[str]) -> Iterator[list[tuple[int, int]]]:
+    """Yield (line index, ID) once per strategy row, not once per action.
+
+    The unknown UDP controller consumes the entire plan up to --new.
+    Inner circular/payload markers don't isolate their actions from it.
+    """
+    rows: list[tuple[int, int]] | None = None
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if line == "--new" or line.startswith("--new="):
+            if rows:
+                yield rows
+            rows = None
+        elif rows is None and _UNKNOWN_UDP_RE.match(line):
+            rows = []
+        elif rows is not None and line.startswith("--lua-desync="):
+            if tag := _STRATEGY_NUM_RE.search(line):
+                rows.append((index, int(tag[1])))
+    if rows:
+        yield rows
 
 
 def strip_strategy_tags(content: str) -> str:
@@ -21,6 +45,7 @@ def renumber_circular_strategies(content: str) -> str:
     - Counter resets when a new `--payload=...` group starts.
     - `--lua-desync=circular...` / `--lua-desync=circular_quality...` lines are not numbered.
     - Multiple `--lua-desync=...` on the same line get the same strategy number.
+    - Repeated row IDs in the unknown UDP plan are separated after numbering.
     """
     lines = (content or "").splitlines()
     result: list[str] = []
@@ -32,7 +57,7 @@ def renumber_circular_strategies(content: str) -> str:
     for raw in lines:
         stripped = (raw or "").strip()
 
-        if stripped == "--new":
+        if stripped == "--new" or stripped.startswith("--new="):
             after_circular = False
             strategy_counter = 0
             current_payload = object()
@@ -70,6 +95,18 @@ def renumber_circular_strategies(content: str) -> str:
 
         result.append(_STRATEGY_TAG_RE.sub("", raw))
 
+    # Keep every first occurrence (including pass #1) and every unambiguous
+    # historical ID in place. Only later colliding rows need fresh IDs.
+    for rows in _unknown_udp_plans(result):
+        last = max(number for _, number in rows)
+        seen: set[int] = set()
+        for index, number in rows:
+            if number in seen:
+                last += 1
+                result[index] = _STRATEGY_NUM_RE.sub(f":strategy={last}", result[index])
+            else:
+                seen.add(number)
+
     return "\n".join(result)
 
 
@@ -88,4 +125,15 @@ def apply_strategy_permutation(content: str, perm: dict[int, int] | None) -> str
         old_no = int(match.group(1))
         return f":strategy={perm.get(old_no, old_no)}"
 
-    return _STRATEGY_NUM_RE.sub(_repl, content)
+    # The legacy permutation comes from TLS. Never let it displace UDP pass
+    # or merge distinct IDs in a shorter plan by applying only half a swap.
+    lines = content.splitlines(keepends=True)
+    protected: set[int] = set()
+    for rows in _unknown_udp_plans(lines):
+        ids = {number for _, number in rows}
+        if perm.get(1, 1) != 1 or {perm.get(n, n) for n in ids} != ids:
+            protected.update(index for index, _ in rows)
+    return "".join(
+        line if i in protected else _STRATEGY_NUM_RE.sub(_repl, line)
+        for i, line in enumerate(lines)
+    )

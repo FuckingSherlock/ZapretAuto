@@ -23,10 +23,14 @@ import queue
 import sys
 import threading
 from dataclasses import asdict
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.staticfiles import StaticFiles
+from starlette.types import Scope
+from starlette.responses import Response
+from pydantic import BaseModel, ConfigDict
 
 from orch.core.strategy_describe import describe_strategy_info
 from orch.service.commands import OrchestraService, ServiceError, get_service
@@ -40,6 +44,21 @@ _SSE_IDLE_TIMEOUT_SEC = 15.0
 # отвечаем 403. Порты любые, IPv6 принимается и в скобочной форме («[::1]:8790»).
 # Whitelist — константой здесь, а не в config.py: это не пользовательская настройка.
 _ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class RevalidatingStaticFiles(StaticFiles):
+    """Reuse unchanged bytes, but never serve stale UI after a local update."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+class LearnedResetRequest(BaseModel):
+    # A typo in the mode must not accidentally trigger a destructive reset.
+    model_config = ConfigDict(extra="forbid")
+    order: Literal["keep", "recalculate"] = "keep"
 
 
 def _sse_chunk(event: str, data: dict[str, Any]) -> str:
@@ -322,8 +341,8 @@ def create_app(
         )
 
     @app.post("/api/learned/reset")
-    def api_learned_reset() -> dict[str, Any]:
-        return _invoke(svc.learned_reset)
+    def api_learned_reset(payload: LearnedResetRequest = Body(default=LearnedResetRequest())) -> dict[str, Any]:
+        return _invoke(svc.learned_reset, order=payload.order)
 
     @app.post("/api/import/zapretgui")
     def api_import_zapretgui() -> dict[str, Any]:
@@ -455,8 +474,12 @@ def create_app(
     # ==================== Рейтинги / история ====================
 
     @app.get("/api/ratings")
-    def api_ratings(limit: int = Query(default=100)) -> dict[str, Any]:
-        return _invoke(svc.ratings, limit)
+    def api_ratings(
+        limit: int = Query(default=100),
+        q: str = Query(default=""),
+        include: list[str] | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return _invoke(svc.ratings, limit, q, include=include)
 
     @app.delete("/api/history")
     def api_history_clear(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
@@ -671,9 +694,7 @@ def create_app(
     # mount "/" ловит только "/", "/app.js", "/styles.css", "/js/*" и т.п.
     static = _static_dir()
     if static:
-        from starlette.staticfiles import StaticFiles
-
-        app.mount("/", StaticFiles(directory=static, html=True), name="ui")
+        app.mount("/", RevalidatingStaticFiles(directory=static, html=True), name="ui")
 
     return app
 

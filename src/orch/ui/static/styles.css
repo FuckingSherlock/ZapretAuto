@@ -761,6 +761,10 @@ details.wl-collapse .chip-list {
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 
+#reset-dialog { color: var(--text); font: inherit; }
+#reset-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+#reset-hint { margin-top: 6px; }
+
 .modal-title { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
 .modal-title-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
 .modal-text { color: var(--muted); line-height: 1.5; margin: 0 0 14px; white-space: pre-line; }

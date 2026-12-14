@@ -42,9 +42,24 @@ export function confirmModal(text, { title = "Подтверждение", okLab
   });
 }
 
+/** @returns {Promise<"keep"|"recalculate"|null>} */
+export function confirmReset() {
+  const dialog = $("#reset-dialog");
+  const checkbox = $("#reset-order");
+  checkbox.checked = false;
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      if (dialog.returnValue !== "reset") return resolve(null);
+      resolve(checkbox.checked ? "recalculate" : "keep");
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+
 /** Открыта ли сейчас модалка подтверждения (экранирует перезагрузки страниц). */
 export function isModalOpen() {
-  return !$("#confirm-overlay").classList.contains("hidden");
+  return $("#reset-dialog").open || !$("#confirm-overlay").classList.contains("hidden");
 }
 
 /** Текст предупреждения для операций, рестартящих движок (UDP-локи сбрасываются). */

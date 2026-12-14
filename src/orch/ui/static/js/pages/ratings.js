@@ -1,6 +1,6 @@
 // Страница «Рейтинги»: GET /api/ratings + очистка истории (DELETE /api/history).
 // Компактная таблица: строка = домен (лучшая стратегия, успехи/неудачи, %);
-// клик по шеврону — детали по стратегиям. Фильтр и сортировка клиентские.
+// клик по шеврону — детали по стратегиям. Сервер ищет по всей истории.
 
 import { $, el, setLoading, debounce } from "../dom.js";
 import { getRatings, clearHistory } from "../api.js";
@@ -10,8 +10,51 @@ import { confirmModal } from "../modal.js";
 /** @type {Set<string>} домены с раскрытой detail-строкой */
 const expanded = new Set();
 
-/** @type {Array} полный ответ /api/ratings (без фильтра) */
+/** @type {Array} актуальная страница /api/ratings */
 let allRows = [];
+let totalRows = 0;
+let matchedRows = 0;
+let requestId = 0;
+
+// Храним только имена из показанных результатов. В общем списке сервер
+// добавляет их к топу, возвращая свежие счётчики и только живые записи.
+const RECENT_KEY = "zapretauto.ratings.recent.v1";
+const PAGE_SIZE = 100;
+const MAX_RECENT = 100;
+const MAX_INCLUDE_BYTES = 6000;
+
+function boundedNames(names) {
+  const kept = new Set();
+  let bytes = 0;
+  for (const name of names) {
+    if (typeof name !== "string" || !name.trim() || name.length > 253 || kept.has(name)) continue;
+    // URLSearchParams выдаёт ASCII; учитываем и разделитель & перед каждым include.
+    const size = 1 + new URLSearchParams({ include: name }).toString().length;
+    if (bytes + size > MAX_INCLUDE_BYTES) continue;
+    kept.add(name);
+    bytes += size;
+    if (kept.size === MAX_RECENT) break;
+  }
+  return [...kept];
+}
+
+function loadRecent() {
+  try {
+    const names = JSON.parse(localStorage.getItem(RECENT_KEY));
+    if (Array.isArray(names)) return boundedNames(names);
+  } catch { /* Нет доступа к профилю или повреждён JSON. */ }
+  return [];
+}
+
+let recent = loadRecent();
+
+function saveRecent(names) {
+  recent = boundedNames(names);
+  try {
+    if (recent.length) localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
+    else localStorage.removeItem(RECENT_KEY);
+  } catch { /* В этой сессии список остаётся в памяти. */ }
+}
 
 /** Лучшая стратегия считается только по записям с достаточным числом попыток */
 const MIN_ATTEMPTS_FOR_BEST = 3;
@@ -27,10 +70,6 @@ function totals(row) {
   let ok = 0, fail = 0;
   for (const e of (row.entries || [])) { ok += entryOk(e); fail += entryFail(e); }
   return { ok, fail, total: ok + fail };
-}
-
-function activity(row) {
-  return totals(row).total;
 }
 
 /** rate записи как проценты (0..100); rate может прийти долей или процентами */
@@ -56,28 +95,38 @@ function bestEntry(row) {
 
 async function reload() {
   const page = $("#page-ratings");
+  const needle = $("#ratings-filter").value.trim();
+  const id = ++requestId;
   setLoading(page, true);
   try {
-    const data = dataOf(await getRatings(100)) || {};
+    const data = dataOf(await getRatings(PAGE_SIZE, needle, needle ? [] : recent)) || {};
+    if (id !== requestId || $("#ratings-filter").value.trim() !== needle) return;
     allRows = data.rows || [];
+    totalRows = data.total ?? allRows.length;
+    matchedRows = data.matched ?? allRows.length;
+    if (needle && allRows.length) {
+      saveRecent([...allRows.map((row) => row.domain), ...recent]);
+    } else if (!needle && recent.length) {
+      const live = new Set(allRows.map((row) => row.domain));
+      const retained = recent.filter((name) => live.has(name));
+      if (retained.length !== recent.length) saveRecent(retained);
+    }
     render();
   } catch (err) {
-    toastError(err);
+    if (id === requestId && $("#ratings-filter").value.trim() === needle) toastError(err);
   } finally {
-    setLoading(page, false);
+    if (id === requestId) setLoading(page, false);
   }
 }
 
-/** Фильтр по подстроке домена + сортировка по активности, рендер таблицы */
+/** По убыванию числа успехов. При равенстве сохраняем порядок сервера. */
 function render() {
-  const needle = $("#ratings-filter").value.trim().toLowerCase();
-  const filtered = needle
-    ? allRows.filter((r) => String(r.domain).toLowerCase().includes(needle))
-    : allRows;
-  const sorted = [...filtered].sort((a, b) => activity(b) - activity(a));
+  const needle = $("#ratings-filter").value.trim();
+  const sorted = [...allRows].sort((a, b) => totals(b).ok - totals(a).ok);
 
-  $("#ratings-counts").textContent = `Доменов в истории: ${allRows.length}` +
-    (needle ? ` · по фильтру: ${sorted.length}` : "");
+  $("#ratings-counts").textContent = `Доменов в истории: ${totalRows}` +
+    (needle ? ` · по фильтру: ${matchedRows}` : "") +
+    (sorted.length < matchedRows ? ` · показано: ${sorted.length}` : "");
   $("#ratings-empty").classList.toggle("hidden", sorted.length > 0);
 
   const body = $("#ratings-body");
@@ -172,6 +221,8 @@ function buildEntries(entries) {
 }
 
 async function clearDomain(domain) {
+  // Пустой домен в DELETE /api/history означал бы очистку всей истории.
+  if (typeof domain !== "string" || !domain.trim()) return;
   const ok = await confirmModal(
     `История обучения для ${domain} будет удалена. Оркестратор начнёт перебор стратегий для этого домена заново.`,
     { title: "Очистить историю домена?", okLabel: "🗑 Очистить" },
@@ -180,23 +231,8 @@ async function clearDomain(domain) {
   try {
     await clearHistory(domain);
     expanded.delete(domain);
+    saveRecent(recent.filter((name) => name !== domain));
     toast(`История ${domain} очищена`, "success", 3500);
-    reload();
-  } catch (err) {
-    toastError(err);
-  }
-}
-
-async function clearAll() {
-  const ok = await confirmModal(
-    "Вся история обучения будет удалена. Рейтинги обнулятся.",
-    { title: "Очистить всю историю?", okLabel: "🗑 Очистить всё" },
-  );
-  if (!ok) return;
-  try {
-    await clearHistory(null);
-    expanded.clear();
-    toast("История очищена", "success", 3500);
     reload();
   } catch (err) {
     toastError(err);
@@ -208,7 +244,6 @@ export function reloadRatings() {
 }
 
 export function initRatings() {
-  $("#ratings-filter").addEventListener("input", debounce(render, 200));
+  $("#ratings-filter").addEventListener("input", debounce(reload, 200));
   $("#ratings-reload").addEventListener("click", reload);
-  $("#ratings-clear-all").addEventListener("click", clearAll);
 }

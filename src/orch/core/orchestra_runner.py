@@ -32,6 +32,7 @@ from orch.core.runtime_config import (
     build_probe_exclusion_raw_filter,
 )
 from orch.core.strategy_numbering import renumber_circular_strategies
+from orch.core import learning_order, learning_order_lua, live_rtt
 from orch.core import priors as core_priors
 from orch.core import direct as core_direct
 from orch.core import lua_priors as core_lua_priors
@@ -374,6 +375,8 @@ class OrchestraRunner:
         # Состояние
         self.running_process: Optional[subprocess.Popen] = None
         self.output_thread: Optional[threading.Thread] = None
+        self._live_rtt: Optional[live_rtt.LiveRtt] = None
+        self._rtt_ready = False
         self.stop_event = threading.Event()
         # Подтверждение запуска: поток чтения вывода взводит событие, когда
         # winws2 сообщил о готовности или когда его вывод закончился (процесс
@@ -1451,7 +1454,15 @@ class OrchestraRunner:
 
     def _read_output(self):
         """Поток чтения stdout от winws2 с использованием LogParser"""
+        from orch.core.learning_order_stats import TrialRecorder
+
         parser = LogParser()
+        recorder = getattr(self, "_learning_order_stats", None)
+        if recorder is None:
+            recorder = self._learning_order_stats = TrialRecorder({})
+        recorder.last.clear()
+        recorder.layouts = getattr(self, "_active_learning_layouts", {}) or {}
+        rtt = vars(self).get("_live_rtt")
         history_save_counter = 0
         log_line_counter = 0  # Счётчик строк для периодической проверки размера файла
         # Событие этого запуска: следующий start() создаст новое, и поток
@@ -1470,6 +1481,16 @@ class OrchestraRunner:
         if self.running_process and self.running_process.stdout:
             try:
                 for line in self.running_process.stdout:
+                    # Private frames (even malformed ones) never enter diagnostics,
+                    # the debug file, parser or UI. Drain these through EOF even
+                    # during stop so queued failures can revoke pending samples.
+                    if live_rtt.MARKER in line or (rtt is not None and rtt.token in line):
+                        if rtt is not None:
+                            try:
+                                rtt.observe(line.rstrip("\r\n"))
+                            except Exception:
+                                log("Invalid private RTT frame", "DEBUG")
+                        continue
                     if self.stop_event.is_set():
                         # Остановка: строки больше не разбираем, но канал вывода
                         # дочитываем до конца. Иначе winws2 упрётся в полный канал,
@@ -1542,6 +1563,12 @@ class OrchestraRunner:
 
                         if self._should_ignore_orchestra_event(event):
                             continue
+
+                        if self.learning_enabled and event.event_type in (EventType.SUCCESS, EventType.FAIL):
+                            try:
+                                recorder.observe(event)
+                            except Exception:
+                                log("Invalid learning-order event", "WARNING")
 
                         is_udp = event.l7proto in ("udp", "quic", "stun", "discord", "wireguard", "dht", "unknown")
 
@@ -1929,6 +1956,10 @@ class OrchestraRunner:
                 # Вывод закончился — процесс завершается. Будим start(), если
                 # он ещё ждёт подтверждения запуска.
                 startup_signal.set()
+                if rtt is not None and not rtt.close():
+                    log("Live RTT collector did not finish cleanly", "WARNING")
+                recorder.last.clear()
+                recorder.flush()
                 # Счётчики LOCKED-USE переживать остановку не должны: их
                 # исходы уже не придут (движок мёртв), а новый запуск начнёт
                 # с чистого состояния.
@@ -2084,7 +2115,7 @@ class OrchestraRunner:
             path = rel
         return shlex.quote(path.replace("\\", "/"))
 
-    def _write_runtime_config(self, learned_lua: Optional[str]) -> str:
+    def _write_runtime_config(self, learned_lua: Optional[str], *, collect_rtt: bool = False) -> str:
         """Пишет рабочую копию конфига в user\\lua и возвращает её путь.
 
         Файл поставки не изменяется. Ошибка чтения или записи пробрасывается:
@@ -2160,7 +2191,21 @@ class OrchestraRunner:
         if cfg.process_rules_enabled:
             exclude_ipset_args = (self._exclude_ipset_config_arg(),)
 
-        if cfg.priors_enabled:
+        # Trial order changes transitions, never canonical strategy tags. A
+        # recorded or bundled order takes precedence over legacy renumbering.
+        layout = learning_order.layouts(source_content)
+        ordered = False
+        self._rtt_ready = False
+        if self.learning_enabled:
+            try:
+                source_content, ordered = learning_order_lua.apply_order(
+                    self, source_content, layout, rtt=collect_rtt and bool(layout),
+                )
+                self._rtt_ready = collect_rtt and bool(layout) and ".zapret-lib.lua" in source_content
+            except (OSError, ValueError) as exc:
+                log(f"Порядок обучения не применён, исходный перебор: {exc}", "WARNING")
+
+        if cfg.priors_enabled and not ordered:
             # Permutation глобальная по номерам 1..count; считаем count по первому
             # (основному tls) circular-блоку renumber-результата и применяем её для него.
             first_block_count = _first_circular_block_strategy_count(
@@ -2205,6 +2250,7 @@ class OrchestraRunner:
                 cfg.probes_baseline_port_min, cfg.probes_baseline_port_max
             )
 
+        self._active_learning_layouts = layout if not strategy_perm and self.learning_enabled else {}
         runtime_content = build_orchestra_runtime_config(
             source_content,
             learned_lua_arg=learned_arg,
@@ -2229,6 +2275,16 @@ class OrchestraRunner:
         if self.is_running():
             log("Оркестратор уже запущен", "WARNING")
             return False
+
+        # A previous EOF can race a fast restart. Do not lose its flush
+        # barrier or allow it to consume a new launch's stdout/token.
+        if self.output_thread is not None and self.output_thread.is_alive():
+            self.last_start_error = "Сбор результатов предыдущего запуска ещё не завершён"
+            return False
+        if self._live_rtt is not None and not self._live_rtt.close():
+            self.last_start_error = "Не удалось завершить сбор статистики RTT"
+            return False
+        self._live_rtt = None
 
         if not self.prepare():
             self.last_start_error = "Оркестратор не готов к запуску (проверьте lua/exe/config файлы)"
@@ -2281,7 +2337,7 @@ class OrchestraRunner:
         learned_lua = self._generate_learned_lua()
 
         try:
-            launch_config_path = self._write_runtime_config(learned_lua)
+            launch_config_path = self._write_runtime_config(learned_lua, collect_rtt=True)
         except Exception as e:
             self.last_start_error = f"Не удалось подготовить рабочий конфиг оркестратора: {e}"
             log(self.last_start_error, "ERROR")
@@ -2304,9 +2360,15 @@ class OrchestraRunner:
 
             self.last_start_attempt_ts = time.monotonic()
 
+            child_env = os.environ.copy()
+            child_env.pop(live_rtt.TOKEN_ENV, None)
+            if self._rtt_ready and self._active_learning_layouts:
+                self._live_rtt = live_rtt.LiveRtt(self._active_learning_layouts)
+                child_env[live_rtt.TOKEN_ENV] = self._live_rtt.token
             self.running_process = subprocess.Popen(
                 cmd,
                 cwd=self.zapret_path,
+                env=child_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 startupinfo=self._create_startup_info(),
@@ -2499,7 +2561,24 @@ class OrchestraRunner:
 
     def clear_learned_data(self) -> bool:
         """Очищает данные обучения для переобучения с нуля"""
+        # Legacy single-runner entry point. The service coordinates all
+        # writers for multi-instance resets; respect the same EOF barrier.
+        was_running = self.is_running()
+        if was_running and not self.stop():
+            return False
+        if self.output_thread is not None and self.output_thread.is_alive():
+            return False
+        if self._live_rtt is not None and not self._live_rtt.close():
+            return False
+        recorder = getattr(self, "_learning_order_stats", None)
+        if recorder is not None and not recorder.flush():
+            return False
         result = self.locked_manager.clear()
+        if not result:
+            if was_running:
+                self.start()
+            return False
+        getattr(self, "_success_counts", {}).clear()
 
         # Удаляем файл learned-strategies.lua чтобы при перезапуске был чистый старт
         learned_lua = os.path.join(self.user_lua_path, "learned-strategies.lua")
@@ -2511,11 +2590,11 @@ class OrchestraRunner:
                 log(f"Не удалось удалить learned-strategies.lua: {e}", "WARNING")
 
         # Перезапускаем winws2 чтобы применить сброс (очистить hrec.nstrategy в памяти Lua)
-        if self.is_running():
+        if was_running:
             log("Перезапуск оркестратора после сброса обучения...", "INFO")
             if self.output_callback:
                 self.output_callback("[INFO] Перезапуск оркестратора для применения сброса обучения...")
-            self.restart()
+            return self.start()
 
         return result
 

@@ -14,7 +14,7 @@
   <button class="icon-btn" id="btn-burger" title="Свернуть меню">☰</button>
   <div class="topbar-title">
     <span class="topbar-name">ZapretAuto</span>
-    <span class="topbar-version" id="app-version">v0.1.2</span>
+    <span class="topbar-version" id="app-version">v0.1.3</span>
   </div>
   <div class="topbar-right btns-inline">
     <span class="topbar-version" id="app-update-status" role="status"></span>
@@ -238,7 +238,6 @@
       <div class="toolbar">
         <input type="text" id="ratings-filter" class="input grow" placeholder="Фильтр по домену…">
         <button class="btn" id="ratings-reload">↻ Обновить</button>
-        <button class="btn btn-danger-ghost" id="ratings-clear-all">🗑 Очистить всю историю</button>
       </div>
       <div class="counts-row" id="ratings-counts"></div>
       <div class="card">
@@ -584,6 +583,22 @@
 </div>
 
 <!-- ============ Модальное подтверждение ============ -->
+<dialog class="modal" id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-warning">
+  <form method="dialog">
+    <div class="modal-title-row">
+      <div class="modal-title" id="reset-title">Сбросить обучение?</div>
+      <button class="btn" aria-label="Закрыть" value="cancel">×</button>
+    </div>
+    <p class="modal-text" id="reset-warning">Будут удалены выученные стратегии, ручные закрепления и история обучения. Если основной движок запущен, он перезапустится.</p>
+    <label><input id="reset-order" type="checkbox" aria-describedby="reset-hint"> Пересчитать порядок стратегий</label>
+    <p class="modal-text" id="reset-hint">С галочкой стратегии выстроятся по убыванию процента успеха за прошлое обучение. Без неё порядок сохранится.</p>
+    <div class="modal-btn-row">
+      <button class="btn" value="cancel" autofocus>Отмена</button>
+      <button class="btn btn-primary" value="reset">Сбросить обучение</button>
+    </div>
+  </form>
+</dialog>
+
 <div class="modal-overlay hidden" id="confirm-overlay">
   <div class="modal">
     <div class="modal-title" id="confirm-title">Подтверждение</div>

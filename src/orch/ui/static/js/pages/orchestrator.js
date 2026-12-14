@@ -4,11 +4,33 @@ import { $, el, esc, PHASES, debounce } from "../dom.js";
 import { engineStart, engineStop, getStatus, resetLearned, probesStatus, probesCheck, probeResultOf, getEngines, engineInstanceSetEnabled } from "../api.js";
 import { state, subscribe } from "../events.js";
 import { toast, toastError } from "../toast.js";
-import { confirmModal, RESTART_WARNING } from "../modal.js";
+import { confirmReset } from "../modal.js";
 
 const MAX_LINES = 4000;
-/** Групп старше этого числа рендерятся свёрнутыми (DOM и шум под контролем) */
-const GROUP_EXPANDED_LIMIT = 50;
+// Сохраняем только явные раскрытия. Возраст и позиция группы в буфере
+// нестабильны: один и тот же хост может встретиться несколькими сериями.
+const EXPANDED_HOSTS_KEY = "zapretauto.orchestrator.expanded-hosts.v1";
+const expandedHosts = new Set();
+const visibleGroups = new Map();
+try {
+  const saved = JSON.parse(localStorage.getItem(EXPANDED_HOSTS_KEY));
+  if (Array.isArray(saved)) {
+    for (const host of saved) {
+      if (typeof host === "string" && host.trim()) expandedHosts.add(host.trim().toLowerCase());
+    }
+  }
+} catch { /* Пустой или недоступный профиль: всё свёрнуто. */ }
+
+function toggleHost(key) {
+  const open = !expandedHosts.has(key);
+  if (open) expandedHosts.add(key);
+  else expandedHosts.delete(key);
+  try {
+    if (expandedHosts.size) localStorage.setItem(EXPANDED_HOSTS_KEY, JSON.stringify([...expandedHosts]));
+    else localStorage.removeItem(EXPANDED_HOSTS_KEY);
+  } catch { /* Без доступа к хранилищу выбор живёт до закрытия окна. */ }
+  for (const apply of visibleGroups.get(key) || []) apply(open);
+}
 
 /** @type {string[]} полный буфер строк лога */
 let fullLines = [];
@@ -18,7 +40,7 @@ let domainFilter = "";
 /** Активные чипы-фильтры лога; mode: any (OR) / all (AND) */
 const logFilters = { statuses: new Set(), protos: new Set(), locked: false, mode: "any" };
 
-/** Последняя открытая группа (для инкрементального appendLine) */
+/** Последняя группа, в том числе свёрнутая (для инкрементального appendLine) */
 let lastGroupRef = null;
 
 const logView = () => $("#orch-log");
@@ -34,19 +56,23 @@ export function hostFromFailLine(line) {
   return m ? m[1] : null;
 }
 
-/** Хост строки для группировки: исходы, локи, APPLIED, лок-heartbeat. */
+// Ключ события может быть именем сервиса («discord voice»), не DNS-хостом
+// для ⚡. Читаем поле до разделителя события, а не до первого пробела.
+const HEARTBEAT_RE = /🔁 лок: (\S.*?) = strategy (?:\d+|\?)(?: ×(\d+))?/;
+const GROUP_PATTERNS = [
+  /[✗✓] (?:SUCCESS|FAIL): (\S.*?)(?::\d+)? strategy=/,
+  /🔒 LOCKED: (\S.*?)(?::\d+)? = strategy/,
+  /🔓 UNLOCKED: (\S.*?)(?::\d+)? - /,
+  /APPLIED: (\S.*?) (?:= strategy|\d+ → \d+)/,
+  HEARTBEAT_RE,
+];
+
 export function hostFromLine(line) {
   if (!line) return null;
-  let m = line.match(/[✗✓] (?:SUCCESS|FAIL): (\S+?)(?::\d+)? strategy=/);
-  if (m) return m[1];
-  m = line.match(/🔒 LOCKED: (\S+?)(?::\d+)? = strategy/);
-  if (m) return m[1];
-  m = line.match(/🔓 UNLOCKED: (\S+?)(?::\d+)? - /);
-  if (m) return m[1];
-  m = line.match(/APPLIED: (\S+) = strategy/);
-  if (m) return m[1];
-  m = line.match(/🔁 лок: (\S+) = strategy/);
-  if (m) return m[1];
+  for (const pattern of GROUP_PATTERNS) {
+    const m = line.match(pattern);
+    if (m) return m[1].trim().replace(/[ \t]+/g, " ");
+  }
   return null;
 }
 
@@ -104,7 +130,7 @@ function buildGroups(lines) {
   for (const line of lines) {
     const host = hostFromLine(line);
     const last = groups[groups.length - 1];
-    if (host && last && last.host === host) last.lines.push(line);
+    if (host && last?.host?.toLowerCase() === host.toLowerCase()) last.lines.push(line);
     else groups.push({ host, lines: [line] });
   }
   return groups;
@@ -121,9 +147,9 @@ export function groupStats(lines) {
     else if (l.includes("· лок")) lockedMarked = true;
     // heartbeat-лок раннера «🔁 лок: host = strategy N ×M» — отдельный паттерн
     // (не исход): ×M суммируется в locked, без ×M — просто признак «залочено».
-    const hb = l.match(/🔁 лок: \S+ = strategy \d+(?: ×(\d+))?/);
+    const hb = l.match(HEARTBEAT_RE);
     if (hb) {
-      if (hb[1]) locked += parseInt(hb[1], 10);
+      if (hb[2]) locked += parseInt(hb[2], 10);
       else lockedMarked = true;
     }
     const pm = l.match(/^\[\d{2}:\d{2}:\d{2}\] \[([A-Za-z]+)\]/);
@@ -134,7 +160,9 @@ export function groupStats(lines) {
 
 /** DOM одной группы: заголовок (домен + бейджи) + тело с детьми. Свёрнутые
  *  группы ленивы: дети рендерятся при первом разворачивании. */
-function buildGroupEl(group, expanded) {
+function buildGroupEl(group) {
+  const key = group.host.trim().toLowerCase();
+  const expanded = expandedHosts.has(key);
   const st = groupStats(group.lines);
   const body = el("div", { class: "log-group-body" });
   if (expanded) for (const line of group.lines) body.append(makeLineEl(line));
@@ -158,14 +186,18 @@ function buildGroupEl(group, expanded) {
   ]);
   const box = el("div", { class: `log-group${expanded ? "" : " collapsed"}` }, [header, body]);
 
-  const toggle = () => {
-    const collapsed = box.classList.toggle("collapsed");
-    header.setAttribute("aria-expanded", String(!collapsed));
-    header.title = collapsed ? "Развернуть группу" : "Свернуть группу";
-    if (!collapsed && !body.childNodes.length) {
+  const setExpanded = (open) => {
+    box.classList.toggle("collapsed", !open);
+    header.setAttribute("aria-expanded", String(open));
+    header.title = open ? "Свернуть группу" : "Развернуть группу";
+    if (!open) body.replaceChildren();
+    else if (!body.childNodes.length) {
       for (const line of group.lines) body.append(makeLineEl(line));
     }
   };
+  if (!visibleGroups.has(key)) visibleGroups.set(key, []);
+  visibleGroups.get(key).push(setExpanded);
+  const toggle = () => toggleHost(key);
   header.addEventListener("click", toggle);
   header.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
@@ -180,6 +212,7 @@ function trackLastGroup(boxEl, group) {
   const st = groupStats(group.lines);
   lastGroupRef = {
     host: group.host,
+    lines: group.lines,
     body: boxEl.querySelector(".log-group-body"),
     countsEl: boxEl.querySelector(".group-counts"),
     lockedEl: boxEl.querySelector(".locked-tag"),
@@ -192,6 +225,7 @@ function rerender() {
   const view = logView();
   const shown = fullLines.filter(matchesFilter);
   view.innerHTML = "";
+  visibleGroups.clear();
   lastGroupRef = null;
   if (!shown.length) {
     view.innerHTML = '<span class="ln empty">Лог обучения будет отображаться здесь…</span>';
@@ -199,19 +233,16 @@ function rerender() {
     return;
   }
   const groups = buildGroups(shown);
-  const firstExpanded = Math.max(0, groups.length - GROUP_EXPANDED_LIMIT);
   const frag = document.createDocumentFragment();
-  for (let i = 0; i < groups.length; i++) {
-    const g = groups[i];
+  for (const g of groups) {
     if (!g.host) {
       for (const line of g.lines) frag.append(makeLineEl(line));
       continue;
     }
-    const boxEl = buildGroupEl(g, i >= firstExpanded);
-    frag.append(boxEl);
+    frag.append(buildGroupEl(g));
   }
   view.append(frag);
-  // Инкрементальный append продолжает последнюю раскрытую группу
+  // Инкрементальный append продолжает и свёрнутую группу.
   const lastG = groups[groups.length - 1];
   const lastBox = view.lastElementChild;
   if (lastG && lastG.host && lastBox && lastBox.classList && lastBox.classList.contains("log-group")) {
@@ -248,18 +279,19 @@ function appendLine(line) {
   const wasNearBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 60;
   const host = hostFromLine(line);
 
-  if (host && lastGroupRef && lastGroupRef.host === host) {
-    // продолжение группы: ребёнок + обновление бейджей
-    lastGroupRef.body.append(makeLineEl(line));
+  if (host && lastGroupRef && lastGroupRef.host.toLowerCase() === host.toLowerCase()) {
+    // У свёрнутой группы элементы появятся только при раскрытии.
+    lastGroupRef.lines.push(line);
+    if (lastGroupRef.body.childNodes.length) lastGroupRef.body.append(makeLineEl(line));
     if (line.includes("✓")) lastGroupRef.counts.ok++;
     if (line.includes("✗")) lastGroupRef.counts.fail++;
     const lm = line.match(/· лок ×(\d+)/);
     if (lm) lastGroupRef.counts.locked += parseInt(lm[1], 10);
     else if (line.includes("· лок")) lastGroupRef.counts.marked = true;
     // heartbeat-лок «🔁 лок: host = strategy N ×M» — тот же счётчик бейджа
-    const hb = line.match(/🔁 лок: \S+ = strategy \d+(?: ×(\d+))?/);
+    const hb = line.match(HEARTBEAT_RE);
     if (hb) {
-      if (hb[1]) lastGroupRef.counts.locked += parseInt(hb[1], 10);
+      if (hb[2]) lastGroupRef.counts.locked += parseInt(hb[2], 10);
       else lastGroupRef.counts.marked = true;
     }
     lastGroupRef.countsEl.textContent = `✓${lastGroupRef.counts.ok} · ✗${lastGroupRef.counts.fail}`;
@@ -274,9 +306,10 @@ function appendLine(line) {
         : "🔒 лок";
     }
   } else if (host) {
-    const boxEl = buildGroupEl({ host, lines: [line] }, true);
+    const group = { host, lines: [line] };
+    const boxEl = buildGroupEl(group);
     view.append(boxEl);
-    trackLastGroup(boxEl, { host, lines: [line] });
+    trackLastGroup(boxEl, group);
   } else {
     view.append(makeLineEl(line));
     lastGroupRef = null; // INFO/raw-строка закрывает группу
@@ -567,17 +600,21 @@ async function toggleEngine() {
 }
 
 async function relearn() {
-  const ok = await confirmModal(
-    `${RESTART_WARNING}\n\nВыученные стратегии и история будут очищены.`,
-    { title: "Сбросить обучение?", okLabel: "↻ Сбросить" },
-  );
-  if (!ok) return;
   const btn = $("#btn-relearn");
+  if (btn.disabled) return;
   btn.disabled = true;
   try {
-    await resetLearned();
-    toast("Обучение сброшено", "success", 3500);
-    appendLine("[INFO] Обучение сброшено (по команде из UI)");
+    const order = await confirmReset();
+    if (order === null) return;
+    const result = await resetLearned(order);
+    let message = "Обучение сброшено";
+    if (order === "recalculate") {
+      message += result.order_recalculated
+        ? ". Порядок стратегий пересчитан"
+        : ". Недостаточно данных, порядок стратегий сохранён";
+    }
+    toast(message, "success", 3500);
+    appendLine(`[INFO] ${message} (по команде из UI)`);
   } catch (err) {
     toastError(err);
   } finally {

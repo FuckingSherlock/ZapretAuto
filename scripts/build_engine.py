@@ -19,6 +19,7 @@ PACKAGING = ROOT / "packaging"
 CACHE = ROOT / "build" / "engine-cache"
 GUI = "https://github.com/zapret-discordyoutube/zapretgui/releases/download/21.1.7.313/"
 REVISION = "f01107c385e60de5f6df7512720e11a2ebfc4f6d"
+PROFILE_SHA256 = "0b11567a1f6b34277d8e570bac5e5aa833b3c588e06f02e00589aff421c86c69"
 SOURCES = {
     "zapret.tar.gz": (
         "https://codeload.github.com/zapret-discordyoutube/zapret2-fork/tar.gz/" + REVISION,
@@ -144,10 +145,15 @@ def resources(destination: Path) -> None:
         target = destination / path
         target.parent.mkdir(exist_ok=True, parents=True)
         target.write_bytes(verified(stream[offset:offset + size], sha, path))
-    config = (destination / "lua/circular-config.txt").read_text(encoding="utf-8-sig")
+    # Keep upstream verification above intact. The single project-owned
+    # overlay is a static template, never a generated or learned runtime.
+    template = verified((PACKAGING / "circular-config.txt").read_bytes(),
+                        PROFILE_SHA256, "ZapretAuto profiles")
+    config = template.decode("utf-8")
     for path in re.findall(r"(?:bin|lua|windivert\.filter)/[A-Za-z0-9._-]+", config):
         if path != "lua/whitelist.txt" and path not in inventory:
             raise ValueError(f"Missing static dependency: {path}")
+    (destination / "lua/circular-config.txt").write_bytes(template)
 
 
 def stage_engine(runtime: Path) -> None:

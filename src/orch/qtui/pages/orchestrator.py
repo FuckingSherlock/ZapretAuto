@@ -15,7 +15,7 @@
 - фильтры: домен (debounce 150 мс), чипы статус/прото/лок, режим any/all
   (OR/AND), счётчик «Показано X из Y»;
 - «⚡» на FAIL-строках → прямая baseline-проверка цели (svc.probes_check);
-- «Сбросить обучение» → confirm-диалог с RESTART_WARNING;
+- «Сбросить обучение» → подтверждение с выбором пересчёта порядка;
 - расшифровка «strategy N» в строках лога (LOCKED/APPLIED/лок-heartbeat):
   orch.core.strategy_describe по рабочей копии конфига, кэш (askey, N),
   вызов через call_service, сброс кэша на старте движка;
@@ -53,19 +53,22 @@ from orch.core.strategy_describe import StrategyInfo, describe_strategy_info
 MAX_LINES = 4000
 """Кольцевой буфер строк лога (js: MAX_LINES; при превышении — trim + rerender)."""
 
-GROUP_EXPANDED_LIMIT = 50
-"""Групп старше этого числа рендерятся свёрнутыми (js: GROUP_EXPANDED_LIMIT)."""
+_EXPANDED_HOSTS_KEY = "orchestrator/expanded-hosts-v1"
+
+
+def _log_group_settings() -> QtCore.QSettings:
+    """Локальное состояние UI, отдельно от обучения и настроек движка."""
+    from orch.infra.layout import APPLICATION_PATHS
+
+    return QtCore.QSettings(
+        str(APPLICATION_PATHS.data_root / "qt-ui.ini"), QtCore.QSettings.Format.IniFormat
+    )
 
 FILTER_DEBOUNCE_MS = 150
 """Debounce ввода домен-фильтра (js: debounce(…, 150))."""
 
 DIRECT_OK_RELOAD_MS = 500
 """Debounce обновления чипа direct-ok (js: debounce(reloadDirectOk, 500))."""
-
-# Текст предупреждения для операций, рестартящих движок (modal.js: RESTART_WARNING).
-RESTART_WARNING = (
-    "Движок будет перезапущен. UDP-локи (голос) сбросятся — нужен перезаход в канал."
-)
 
 # dom.js: PHASES — заголовки фаз карточки статуса.
 PHASES: dict[str, tuple[str, str]] = {
@@ -446,19 +449,42 @@ def _default_service_factory() -> Any:
 _service_factory: Callable[[], Any] = _default_service_factory
 
 
-def _confirm_reset(parent: QtWidgets.QWidget | None) -> bool:
-    """Confirm-диалог сброса обучения (js: confirmModal + RESTART_WARNING).
-
-    Выделен в функцию-шов для тестов (QMessageBox.exec() блокирует цикл).
-    """
-    box = QtWidgets.QMessageBox(parent)
-    box.setWindowTitle("Сбросить обучение?")
-    box.setText(f"{RESTART_WARNING}\n\nВыученные стратегии и история будут очищены.")
-    yes = box.addButton("↻ Сбросить", QtWidgets.QMessageBox.YesRole)
-    box.addButton("Отмена", QtWidgets.QMessageBox.NoRole)
-    box.setDefaultButton(yes)
-    box.exec()
-    return box.clickedButton() is yes
+def _confirm_reset(parent: QtWidgets.QWidget | None) -> str | None:
+    """Возвращает режим только при явном подтверждении."""
+    dialog = QtWidgets.QDialog(parent)
+    dialog.setWindowTitle("Сбросить обучение?")
+    dialog.setMinimumWidth(420)
+    layout = QtWidgets.QVBoxLayout(dialog)
+    warning = QtWidgets.QLabel(
+        "Будут удалены выученные стратегии, ручные закрепления и история обучения. "
+        "Если основной движок запущен, он перезапустится."
+    )
+    warning.setWordWrap(True)
+    layout.addWidget(warning)
+    reorder = QtWidgets.QCheckBox("Пересчитать порядок стратегий")
+    layout.addWidget(reorder)
+    hint = QtWidgets.QLabel(
+        "С галочкой стратегии выстроятся по убыванию процента успеха за прошлое обучение. "
+        "Без неё порядок сохранится."
+    )
+    hint.setWordWrap(True)
+    reorder.setAccessibleDescription(hint.text())
+    layout.addWidget(hint)
+    buttons = QtWidgets.QDialogButtonBox()
+    reset = buttons.addButton("Сбросить обучение", QtWidgets.QDialogButtonBox.AcceptRole)
+    cancel = buttons.addButton("Отмена", QtWidgets.QDialogButtonBox.RejectRole)
+    reset.setAutoDefault(False)
+    cancel.setDefault(True)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    cancel.setFocus()
+    try:
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        return "recalculate" if reorder.isChecked() else "keep"
+    finally:
+        dialog.deleteLater()
 
 
 # ==== Страница ===================================================================
@@ -492,6 +518,9 @@ class OrchestratorPage(QtWidgets.QWidget):
             "mode": "any",
         }
         self._last_group_ref: dict[str, Any] | None = None  # js: lastGroupRef
+        self._log_settings = _log_group_settings()
+        saved = self._log_settings.value(_EXPANDED_HOSTS_KEY, [], type=list)
+        self._expanded_hosts = {s.strip().lower() for s in saved if isinstance(s, str) and s.strip()}
         self._empty_item: QtWidgets.QTreeWidgetItem | None = None
         self._status: dict[str, Any] | None = None  # js: state.status
         self._phase = "idle"  # js: state.phase
@@ -720,6 +749,8 @@ class OrchestratorPage(QtWidgets.QWidget):
         self._tree.setColumnWidth(1, 160)
         self._tree.setColumnWidth(2, 120)
         self._tree.itemClicked.connect(self._on_tree_item_clicked)
+        self._tree.itemExpanded.connect(self._on_group_toggled)
+        self._tree.itemCollapsed.connect(self._on_group_toggled)
 
         # Строка «показано N из M» + текст текущего фильтра — прямо над логом,
         # чтобы состояние фильтрации было видно, не глядя в колонку справа.
@@ -1644,11 +1675,34 @@ class OrchestratorPage(QtWidgets.QWidget):
             return f"🔒 лок ×{counts['locked']}"
         return "🔒 лок" if counts["locked_marked"] else ""
 
+    def _on_group_toggled(self, item: QtWidgets.QTreeWidgetItem) -> None:
+        if item.data(0, _ROLE_KIND) != "group":
+            return
+        key = item.data(0, _ROLE_HOST).strip().lower()
+        opened = item.isExpanded()
+        if opened == (key in self._expanded_hosts):
+            return  # восстановление после перерисовки, не действие пользователя
+        if opened:
+            self._expanded_hosts.add(key)
+        else:
+            self._expanded_hosts.discard(key)
+        if self._expanded_hosts:
+            self._log_settings.setValue(_EXPANDED_HOSTS_KEY, sorted(self._expanded_hosts))
+        else:
+            self._log_settings.remove(_EXPANDED_HOSTS_KEY)
+        self._log_settings.sync()
+        # Несмежные серии остаются отдельными группами, но выбор у хоста один.
+        with QtCore.QSignalBlocker(self._tree):
+            for index in range(self._tree.topLevelItemCount()):
+                other = self._tree.topLevelItem(index)
+                if other.data(0, _ROLE_KIND) == "group" and other.data(0, _ROLE_HOST).strip().lower() == key:
+                    other.setExpanded(opened)
+
     def _make_group_item(self, host: str, lines: list[str]) -> QtWidgets.QTreeWidgetItem:
         """Заголовок группы: домен + бейджи (js: buildGroupEl). Дети — строки.
 
         Дети добавляются сразу (Qt держит тысячи_ITEMS без ленивости DOM),
-        свёрнутость старых групп — на этапе вставки (GROUP_EXPANDED_LIMIT).
+        состояние раскрытия восстанавливаем после вставки в дерево.
         """
         st = group_stats(lines)
         protos = " ".join(f"[{p}]" for p in st["protos"])
@@ -1670,7 +1724,7 @@ class OrchestratorPage(QtWidgets.QWidget):
         return item
 
     def _track_last_group(self, host: str, item: QtWidgets.QTreeWidgetItem, lines: list[str]) -> None:
-        """js: trackLastGroup — последняя раскрытая группа для инкрементального append."""
+        """js: trackLastGroup — последняя группа для инкрементального append."""
         st = group_stats(lines)
         self._last_group_ref = {
             "kind": "group",
@@ -1712,7 +1766,7 @@ class OrchestratorPage(QtWidgets.QWidget):
         index = tree.indexOfTopLevelItem(ref["item"])
         tree.takeTopLevelItem(index)
         tree.insertTopLevelItem(index, group_item)
-        group_item.setExpanded(True)
+        group_item.setExpanded(host.strip().lower() in self._expanded_hosts)
         self._track_last_group(host, group_item, lines)
 
     def _update_group_badges(self, ref: dict[str, Any]) -> None:
@@ -1772,10 +1826,9 @@ class OrchestratorPage(QtWidgets.QWidget):
             self._update_counter()
             return
         groups = build_groups(shown)
-        first_expanded = max(0, len(groups) - GROUP_EXPANDED_LIMIT)
         last_item: QtWidgets.QTreeWidgetItem | None = None
         last_item_is_single_group = False
-        for i, group in enumerate(groups):
+        for group in groups:
             if group["host"] is None:
                 for line in group["lines"]:
                     item = self._make_line_item(line)
@@ -1793,7 +1846,7 @@ class OrchestratorPage(QtWidgets.QWidget):
                 continue
             item = self._make_group_item(group["host"], group["lines"])
             self._tree.addTopLevelItem(item)
-            item.setExpanded(i >= first_expanded)
+            item.setExpanded(group["host"].strip().lower() in self._expanded_hosts)
             last_item = item
             last_item_is_single_group = False
         # Инкрементальный append продолжает последнюю группу: настоящую (2+
@@ -2074,20 +2127,30 @@ class OrchestratorPage(QtWidgets.QWidget):
 
     def _relearn(self) -> None:
         """«Сбросить обучение»: confirm + svc.learned_reset (js: relearn)."""
-        if not _confirm_reset(self):
+        if not self._btn_relearn.isEnabled():
             return
         self._btn_relearn.setEnabled(False)
+        order = _confirm_reset(self)
+        if order is None:
+            self._btn_relearn.setEnabled(True)
+            return
 
         def on_done(_payload: Any) -> None:
-            self._show_status_message("Обучение сброшено", "success")
-            self._append_line("[INFO] Обучение сброшено (по команде из UI)")
+            message = "Обучение сброшено"
+            if order == "recalculate":
+                if _payload.get("order_recalculated"):
+                    message += ". Порядок стратегий пересчитан"
+                else:
+                    message += ". Недостаточно данных, порядок стратегий сохранён"
+            self._show_status_message(message, "success")
+            self._append_line(f"[INFO] {message} (по команде из UI)")
             self._btn_relearn.setEnabled(True)
 
         def on_error(err: str) -> None:
             self._show_status_message(err, "error")
             self._btn_relearn.setEnabled(True)
 
-        self._call_service(lambda: _service_factory().learned_reset(), on_done, on_error)
+        self._call_service(lambda: _service_factory().learned_reset(order=order), on_done, on_error)
 
     def _direct_check_host(self, host: str) -> None:
         """Прямая baseline-проверка цели с FAIL-строки (js: directCheckHost).

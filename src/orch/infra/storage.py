@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -30,6 +31,13 @@ from orch.infra import config as _config
 # ─────────────────────────────────────────────────────────────────────────
 
 SECTION_ORCHESTRA = "orchestra"
+SECTION_LEARNING_ORDER = "learning_order"
+SECTION_LEARNING_STATS = "learning_order_stats"
+SECTION_LEARNING_RTT = "learning_rtt_stats"
+_RTT_SHA = re.compile("[0-9a-f]{64}")
+_RTT_SAMPLES = 31
+_RTT_PER_STRATEGY = 32
+_RTT_BUCKETS = 2048
 # Произвольные JSON-секции приложения (не входят в формат донора, наш документ расширен)
 SECTION_PRIORS = "priors"            # {"network_profile": str, "groups": {...}}
 SECTION_PARKED = "parked"            # {target: {"askey", "fails", "until", "parked_at"}}
@@ -532,6 +540,137 @@ def set_json_section(name: str, value: Any) -> bool:
             connection.rollback()
             raise
     return True
+
+
+def _rtt_hash(value: object) -> bool:
+    return isinstance(value, str) and _RTT_SHA.fullmatch(value) is not None
+
+
+def _rtt_ms(value: object) -> bool:
+    return type(value) in (int, float) and 0 < value <= 60_000
+
+
+def learning_rtt_buckets(doc: object) -> dict:
+    """Validate optional evidence, never trusting a target name as a bucket."""
+    data = _as_dict(doc)
+    if type(data.get("version")) is not int or data["version"] != 1:
+        return {}
+    clean = {}
+    size = 0
+    for family, strategies in _as_dict(data.get("buckets")).items():
+        if family not in ORCHESTRA_ASKEYS:
+            continue
+        for digest, buckets in _as_dict(strategies).items():
+            if not _rtt_hash(digest) or not isinstance(buckets, dict):
+                continue
+            if len(buckets) > _RTT_PER_STRATEGY:
+                continue
+            for key, samples in buckets.items():
+                if not _rtt_hash(key) or not isinstance(samples, list):
+                    continue
+                valid = [ms for ms in samples[-_RTT_SAMPLES:] if _rtt_ms(ms)]
+                if valid:
+                    size += 1
+                    if size > _RTT_BUCKETS:
+                        return {}
+                    clean.setdefault(family, {}).setdefault(digest, {})[key] = valid
+    return clean
+
+
+def get_learning_rtt() -> dict:
+    """Keep SQL failures visible to the enclosing reset/write transaction."""
+    with _LOCK:
+        db = _get_connection_locked()
+        row = db.execute("SELECT value FROM sections WHERE name=?", (SECTION_LEARNING_RTT,)).fetchone()
+        if not row:
+            return {"version": 1, "buckets": {}}
+        try:
+            return _as_dict(json.loads(row[0]))
+        except (ValueError, RecursionError):
+            return {}
+
+
+def record_learning_rtt(family: str, fingerprint: str, bucket_hash: str, ms: float) -> bool:
+    """Append one independent observation. At capacity, only update known buckets."""
+    if (family not in ORCHESTRA_ASKEYS or not _rtt_hash(fingerprint)
+            or not _rtt_hash(bucket_hash) or not _rtt_ms(ms)):
+        return False
+    with _LOCK:
+        db = _get_connection_locked()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            doc = get_learning_rtt()
+            if type(doc.get("version")) is not int or doc["version"] != 1:
+                db.rollback()
+                return False
+            buckets = learning_rtt_buckets(doc)
+            targets = buckets.setdefault(family, {}).setdefault(fingerprint, {})
+            if bucket_hash not in targets and (
+                len(targets) >= _RTT_PER_STRATEGY
+                or sum(len(group) for strategies in buckets.values() for group in strategies.values()) >= _RTT_BUCKETS
+            ):
+                db.rollback()
+                return False
+            targets[bucket_hash] = [*targets.get(bucket_hash, []), ms][-_RTT_SAMPLES:]
+            _write_json_section_locked(db, SECTION_LEARNING_RTT, {"version": 1, "buckets": buckets})
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return True
+
+
+def reset_orchestra_learning(
+    recalculate: Callable[[dict, dict], dict | None] | None = None,
+) -> bool:
+    """Finish one learning cycle atomically; return whether an order was computed.
+
+    Read the raw document strictly: the forgiving getters may silently replace a
+    damaged section with defaults. Reset must never rewrite unrelated fields.
+    The callback receives the final fingerprint counts and previous order.
+    """
+    global _CACHE
+    with _LOCK:
+        connection = _get_connection_locked()
+
+        def read(name: str) -> dict:
+            row = connection.execute("SELECT value FROM sections WHERE name=?", (name,)).fetchone()
+            doc = {} if row is None else json.loads(row[0])
+            if not isinstance(doc, dict):
+                raise ValueError(f"Некорректная секция {name}")
+            return doc
+
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            current = read(SECTION_ORCHESTRA)
+            stats = read(SECTION_LEARNING_STATS)
+            recalculated = False
+            if stats and (stats.get("version") != 1 or not isinstance(stats.get("counts"), dict)):
+                raise ValueError("Неподдерживаемый формат статистики обучения")
+            if recalculate is not None and stats.get("counts"):
+                before = read(SECTION_LEARNING_ORDER)
+                if before and (before.get("version") != 1 or not isinstance(before.get("orders"), dict)):
+                    raise ValueError("Неподдерживаемый формат порядка стратегий")
+                after = recalculate(stats["counts"], before)
+                if after:
+                    if after != before:
+                        _write_json_section_locked(connection, SECTION_LEARNING_ORDER, after)
+                    recalculated = True
+            current.update(
+                locked=default_orchestra_locked_maps(),
+                user_locked=default_orchestra_user_locked_maps(),
+                history={},
+            )
+            _write_orchestra_locked(connection, current)
+            connection.execute(
+                "DELETE FROM sections WHERE name IN (?, ?)", (SECTION_LEARNING_STATS, SECTION_LEARNING_RTT)
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        _CACHE = None
+        return recalculated
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -1277,6 +1416,7 @@ __all__ = [
     "ORCHESTRA_ASKEYS",
     "PROCESS_OBSERVATIONS_LIMIT_MAX",
     "SECTION_DIRECT_OK",
+    "SECTION_LEARNING_RTT",
     "SECTION_ORCHESTRA",
     "SECTION_PARKED",
     "SECTION_PRIORS",
@@ -1284,6 +1424,10 @@ __all__ = [
     "SECTION_STRATEGY_CATALOG",
     "add_orchestra_user_locked",
     "add_orchestra_whitelist_domain",
+    "get_learning_rtt",
+    "learning_rtt_buckets",
+    "record_learning_rtt",
+    "reset_orchestra_learning",
     "clear_orchestra_history",
     "clear_orchestra_locked_map",
     "clear_orchestra_user_blocked",

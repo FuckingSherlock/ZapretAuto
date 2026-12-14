@@ -2226,18 +2226,111 @@ class OrchestraService:
 
     # ==================== сброс обучения / импорт ====================
 
-    def learned_reset(self) -> dict[str, Any]:
-        """POST /api/learned/reset → clear_learned_data как в доноре (+рестарт если шёл)."""
+    @staticmethod
+    def _rank_learning_cycle(primary: Any, samples: dict, previous: dict, rtt=None) -> dict | None:
+        """A missing layout or no matching fingerprints must leave the order untouched."""
+        from orch.core.learning_order import layout_for_runner, rank_order
+
+        try:
+            layout = layout_for_runner(primary)
+        except FileNotFoundError:
+            return None
+        counts = {}
+        for key, ids in layout.items():
+            for strategy, digest in ids.items():
+                pair = samples.get(digest)
+                if (
+                    isinstance(pair, list) and len(pair) == 2
+                    and all(type(n) is int and n >= 0 for n in pair) and sum(pair)
+                ):
+                    counts.setdefault(key, {})[strategy] = pair
+        return rank_order(layout, counts, previous, rtt=rtt) if counts else None
+
+    def learned_reset(self, order: str = "keep") -> dict[str, Any]:
+        """Stop learning writers, commit one reset, restore only previously active writers."""
+        from orch.core.locked_strategies_manager import LockedStrategiesManager
+
+        if order not in ("keep", "recalculate"):
+            raise ValueError("Неизвестный режим сброса обучения")
         with self._op_lock:
-            runner = self.ensure_runner()
-            was_running = bool(runner.is_running())
-            cleared = bool(runner.clear_learned_data())
-            # clear_learned_data сам рестартует живой движок (память Lua hrec).
-            self._set_phase("running" if runner.is_running() else "stopped")
+            primary = self.ensure_runner()
+            engines = self._engines
+            writers = [
+                (runner, name)
+                for runner, name, _ in self._log_runners(primary)
+                if getattr(runner, "learning_enabled", True)
+            ]
+            active = [(r, name) for r, name in writers if r.is_running()]
+            committed = recalculated = False
+            errors = []
+            try:
+                if active:
+                    self._set_phase("stopping")
+                    self._publish_status(force=True)
+                for runner, name in active:
+                    if engines is not None:
+                        engines.stop_instance(name)
+                    elif not runner.stop():
+                        raise ServiceError("Движок не подтвердил остановку")
+                for runner, name in writers:
+                    # stop() has a bounded join and can itself enqueue a final save().
+                    reader = getattr(runner, "output_thread", None)
+                    if reader is not None and reader.is_alive():
+                        reader.join(timeout=3.0)
+                    if runner.is_running() or (reader is not None and reader.is_alive()):
+                        raise ServiceError(f"{name or 'Движок'}: сбор результатов ещё не завершён")
+                    live_rtt = getattr(runner, "_live_rtt", None)
+                    if live_rtt is not None and not live_rtt.close():
+                        raise ServiceError("Не удалось сохранить статистику RTT завершённого цикла")
+                    recorder = getattr(runner, "_learning_order_stats", None)
+                    if recorder is not None and not recorder.flush():
+                        raise ServiceError("Не удалось сохранить статистику завершённого цикла")
+                    runner.locked_manager.flush()
+                    runner.locked_manager.flush_history()
+
+                def rank(samples, before):
+                    # The callback runs under reset's lock and BEGIN IMMEDIATE.
+                    rtt = self._storage().get_learning_rtt()
+                    return self._rank_learning_cycle(primary, samples, before, rtt)
+
+                recalculated = LockedStrategiesManager.reset_learning(
+                    [runner.locked_manager for runner, _ in writers],
+                    rank if order == "recalculate" else None,
+                )
+                committed = True
+                # start() rebuilds this generated file from the newly committed state.
+                for runner, _ in writers:
+                    getattr(runner, "_success_counts", {}).clear()
+                    if getattr(runner, "user_lua_path", None):
+                        (Path(runner.user_lua_path) / "learned-strategies.lua").unlink(missing_ok=True)
+            except Exception as exc:
+                errors.append(str(exc))
+
+            for runner, name in active:
+                try:
+                    if runner.is_running():
+                        continue
+                    reader = getattr(runner, "output_thread", None)
+                    if reader is not None and reader.is_alive():
+                        raise ServiceError("предыдущий сбор результатов не завершён")
+                    if engines is not None:
+                        engines.start_instance(name)
+                    elif not runner.start():
+                        raise ServiceError(getattr(runner, "last_start_error", "") or "запуск не подтверждён")
+                    if not runner.is_running():
+                        raise ServiceError("процесс завершился при запуске")
+                except Exception as exc:
+                    errors.append(f"Не удалось перезапустить {name or 'движок'}: {exc}")
+            self._set_phase("running" if primary.is_running() else "stopped")
             self._publish_status(force=True)
-            if not cleared:
-                raise ServiceError("Не удалось очистить данные обучения")
-        return {"ok": True, "restarted": was_running}
+            if errors:
+                message = ("Обучение сброшено, но " if committed else "Обучение не сброшено: ") + "; ".join(errors)
+                self._publish("error", {"message": message})
+                raise ServiceError(message)
+            result = {"ok": True, "restarted": bool(active)}
+            if order == "recalculate":
+                result["order_recalculated"] = recalculated
+            return result
 
     def import_zapretgui(self) -> dict[str, Any]:
         """POST /api/import/zapretgui → разовый импорт обучения установки (read-only)."""
@@ -2711,14 +2804,19 @@ class OrchestraService:
 
     # ==================== рейтинги / история ====================
 
-    def ratings(self, limit: int = 100) -> dict[str, Any]:
-        """GET /api/ratings?limit=100 → {rows: [{domain, entries: [...]}]}."""
+    def ratings(
+        self, limit: int = 100, q: str = "", *, include: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return the top ratings plus any remembered domain rows when unfiltered."""
         from orch.domain.ratings_workflow import load_orchestra_ratings_state
 
         state = load_orchestra_ratings_state(self.ensure_runner())
         history = state.history or {}
+        needle = q.strip().casefold()
         rows: list[dict[str, Any]] = []
         for domain, strategies in history.items():
+            if needle and needle not in domain.casefold():
+                continue
             entries = [
                 {
                     "strategy": int(strategy),
@@ -2730,14 +2828,22 @@ class OrchestraService:
             ]
             entries.sort(key=lambda entry: (entry["rate"], entry["successes"]), reverse=True)
             rows.append({"domain": domain, "entries": entries})
-        # Домены с наибольшим числом стратегий — выше (как в донорском рендере).
-        rows.sort(key=lambda row: (-len(row["entries"]), row["domain"].lower()))
+        rows.sort(key=lambda row: (
+            -sum(entry["successes"] for entry in row["entries"]), row["domain"].casefold(),
+        ))
         try:
             row_limit = int(limit)
         except (TypeError, ValueError):
             row_limit = 100
         row_limit = max(1, min(row_limit, 1000))
-        return {"rows": rows[:row_limit]}
+        selected = rows[:row_limit]
+        if include and not needle:
+            remembered = {domain for domain in include[:100] if 0 < len(domain) <= 253}
+            selected.extend(row for row in rows[row_limit:] if row["domain"] in remembered)
+            selected.sort(key=lambda row: (
+                -sum(entry["successes"] for entry in row["entries"]), row["domain"].casefold(),
+            ))
+        return {"rows": selected, "total": len(history), "matched": len(rows)}
 
     def history_clear(self, payload: dict[str, Any] | None) -> dict[str, Any]:
         """DELETE /api/history {domain?} — очистить историю (частично/полностью).

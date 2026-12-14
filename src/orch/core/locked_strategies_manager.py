@@ -24,14 +24,13 @@ import json
 import threading
 import time
 import weakref
+from contextlib import ExitStack
 from typing import Dict, Optional, Callable, Set, List, Tuple
 
 from orch.infra.logger import log
 
 from orch.infra.storage import (
-    clear_orchestra_history,
-    clear_orchestra_locked_map,
-    clear_orchestra_user_locked,
+    reset_orchestra_learning,
     get_orchestra_history,
     get_orchestra_locked_map,
     get_orchestra_user_locked,
@@ -602,45 +601,46 @@ class LockedStrategiesManager:
         return hostname in self.user_locked_by_askey[askey]
 
     def clear(self) -> bool:
-        """
-        Очищает все залоченные стратегии и историю.
-
-        Returns:
-            True если очистка успешна
-        """
-        # _save_write_lock + сброс dirty: фоновый поток/flush не должен
-        # записать снятый до очистки снапшот поверх уже очищенной базы.
-        with self._save_write_lock:
-            with self._save_lock:
-                self._save_dirty = False
-            return self._clear_impl()
-
-    def _clear_impl(self) -> bool:
+        """Legacy single-manager reset; the service coordinates all active writers."""
         try:
-            for askey in ASKEY_ALL:
-                clear_orchestra_locked_map(askey)
-                clear_orchestra_user_locked(askey)
-
-            clear_orchestra_history()
-            log("Очищены обученные стратегии, user locks и история в settings.sqlite3", "INFO")
-
-            # Очищаем все словари по askey БЕЗ создания новых (сохраняем ссылки!)
-            for askey in ASKEY_ALL:
-                self.locked_by_askey[askey].clear()
-                self.user_locked_by_askey[askey].clear()
-
-            # Очищаем историю
-            self.strategy_history.clear()
-            self._dirty_history_targets.clear()
-
-            if self.output_callback:
-                self.output_callback("[INFO] Данные обучения и история сброшены")
-
+            self.flush()
+            self.flush_history()
+            self.reset_learning([self])
             return True
-
-        except Exception as e:
-            log(f"Ошибка очистки данных обучения: {e}", "ERROR")
+        except Exception as exc:
+            log(f"Ошибка очистки данных обучения: {exc}", "ERROR")
             return False
+
+    @staticmethod
+    def reset_learning(
+        managers: list["LockedStrategiesManager"],
+        recalculate: Callable[[dict, dict], dict | None] | None = None,
+    ) -> bool:
+        """Hold every writer through commit; keep pending memory intact on rollback."""
+        managers = sorted(set(managers), key=id)
+        with ExitStack() as locks:
+            for manager in managers:
+                locks.enter_context(manager._save_write_lock)
+                locks.enter_context(manager._save_lock)
+            if any(m._save_dirty or m._dirty_history_targets for m in managers):
+                raise RuntimeError("Не удалось сохранить состояние обучения перед сбросом")
+            recalculated = reset_orchestra_learning(recalculate)
+            for manager in managers:
+                manager._save_dirty = False
+                # Preserve references held by the runner.
+                for askey in ASKEY_ALL:
+                    manager.locked_by_askey[askey].clear()
+                    manager.user_locked_by_askey[askey].clear()
+                manager.strategy_history.clear()
+                manager._dirty_history_targets.clear()
+
+        for manager in managers:
+            if manager.output_callback:
+                try:
+                    manager.output_callback("[INFO] Данные обучения и история сброшены")
+                except Exception as exc:
+                    log(f"Ошибка уведомления после сброса: {exc}", "WARNING")
+        return recalculated
 
     def get_all(self) -> Dict[str, int]:
         """Возвращает словарь TLS locked стратегий {hostname: strategy}"""
