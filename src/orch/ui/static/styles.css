@@ -272,14 +272,28 @@ html, body {
   padding-top: 8px;
   border-top: 1px solid var(--card-border);
 }
-.status-engines-title {
-  font-size: 10px;
-  color: var(--muted2);
-  text-transform: uppercase;
-  letter-spacing: 0.7px;
-  margin-bottom: 6px;
+.orch-switches {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  max-width: 470px;
 }
+.orch-switch { min-width: 0; }
+.orch-switch .engineToggle-label { font-size: 13px; font-weight: 500; cursor: pointer; }
+.orch-switch .engineToggle-label:has(button:disabled) { cursor: default; }
+.orch-switch-info {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.orch-switch-info .engineState { font: inherit; }
+.orch-switch-info .btn { font-size: inherit; padding: 2px 6px; margin-top: 2px; }
+.orch-switch-info [data-state="restart"] { color: var(--orange); }
+.orch-switch-info [data-state="error"] { color: var(--red); }
 .engines-rows { display: flex; flex-direction: column; gap: 4px; }
+.engines-rows:not(:empty) { margin-top: 6px; }
 
 .engineRow {
   display: flex;
@@ -292,7 +306,7 @@ html, body {
 }
 .engineRow-name { color: var(--muted); }
 
-/* Тумблер-переключатель (switch-пилюля); текст — только «Игровой фильтр» */
+/* Общий переключатель для экземпляров движка и Pass First. */
 .engineToggle-label { display: inline-flex; align-items: center; gap: 8px; user-select: none; }
 .engineToggle {
   position: relative;

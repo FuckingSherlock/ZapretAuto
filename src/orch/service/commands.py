@@ -237,6 +237,9 @@ class OrchestraService:
         # Сериализация операций жизненного цикла движка: start/stop/restart и
         # мутации, которые сами рестартуют runner, — не параллелить.
         self._op_lock = threading.Lock()
+        # Config mutations not coupled to engine lifecycle (e.g. probes) also
+        # share the config.toml read/modify/write sequence and temporary file.
+        self._config_write_lock = threading.Lock()
         # Мелкая блокировка только на phase/сигнатуру статуса: status() не должен
         # вставать на время длинного start().
         self._state_lock = threading.Lock()
@@ -1863,6 +1866,84 @@ class OrchestraService:
                 return False
         return bool(runner.stop()) if runner is not None else False
 
+    def _pass_first_payload(self, enabled: bool) -> dict[str, Any]:
+        # The saved flag is deliberately separate from the mode loaded on start.
+        # Inspect existing runners only: neither GET nor PUT should create one.
+        active: dict[str, bool | None] = {}
+        unsupported: list[str] = []
+        engines = self._engines
+        if engines is None:
+            names = ["single"] if self._runner is not None else []
+        else:
+            names = [spec.name for spec in engines.specs]
+        incomplete = False
+        for name in names:
+            try:
+                runner = engines.get_runner(name) if engines is not None else self._runner
+                running = runner.is_running() if runner is not None else None
+            except Exception:
+                running = None
+            if type(running) is not bool:
+                incomplete = True
+                continue
+            if not running:
+                continue
+            try:
+                if getattr(runner, "pass_first_supported", None) is False:
+                    unsupported.append(name)
+                    active[name] = None
+                    continue
+                flag = getattr(runner, "pass_first_enabled", None)
+            except Exception:
+                flag = None
+            active[name] = flag if type(flag) is bool else None
+
+        modes = {flag for name, flag in active.items() if name not in unsupported}
+        if incomplete or None in modes:
+            runtime = "unknown"
+        elif not modes:
+            runtime = "unsupported" if unsupported else "stopped"
+        elif len(modes) > 1:
+            runtime = "mixed"
+        else:
+            runtime = "on" if True in modes else "off"
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "restart_required": any(value is not enabled for value in modes),
+            "runtime": runtime,
+            "active_instances": active,
+            "unsupported_instances": unsupported,
+        }
+
+    def pass_first_status(self) -> dict[str, Any]:
+        """Saved setting, not an assertion that all running engines use it."""
+        from orch.infra.config import config_path
+        from orch.infra.config_toml_edit import ConfigEditError, read_pass_first_enabled
+
+        try:
+            with self._op_lock:
+                return self._pass_first_payload(read_pass_first_enabled(config_path()))
+        except ConfigEditError as exc:
+            raise ServiceError(str(exc)) from None
+
+    def pass_first_save(self, payload: Any) -> dict[str, Any]:
+        """Save for the next start. Do not restart, change locks or schedule probes."""
+        from orch.infra.config import config_path, reload_config
+        from orch.infra.config_toml_edit import ConfigEditError, persist_pass_first_enabled
+
+        if not isinstance(payload, dict) or set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
+            raise ValueError("Pass First: требуется только enabled (true или false)")
+        enabled = payload["enabled"]
+        try:
+            with self._op_lock, self._config_write_lock:
+                persist_pass_first_enabled(config_path(), enabled)
+                if reload_config().pass_first_enabled is not enabled:
+                    raise ServiceError("Не удалось подтвердить [pass_first].enabled после сохранения")
+                return self._pass_first_payload(enabled)
+        except ConfigEditError as exc:
+            raise ServiceError(str(exc)) from None
+
     def engines_status(self) -> dict[str, Any]:
         """GET /api/engines → {enabled, primary, instances: {name: {...}}}.
 
@@ -2043,7 +2124,8 @@ class OrchestraService:
             for item in engines.specs
         ]
         try:
-            persist_instance_enabled(config_path(), spec.name, bool(enabled), instances)
+            with self._config_write_lock:
+                persist_instance_enabled(config_path(), spec.name, bool(enabled), instances)
         except ConfigEditError as exc:
             raise ServiceError(f"Тумблер не сохранён в config.toml: {exc}") from None
         self._reload_config_quietly()
@@ -3177,6 +3259,10 @@ class OrchestraService:
 
     def _update_config_toml_section(self, section: str, payload: dict[str, Any]) -> list[str]:
         """Валидирует payload по allowed-map секции и атомарно пишет её в config.toml + reload_config()."""
+        with self._config_write_lock:
+            return self._update_config_toml_section_locked(section, payload)
+
+    def _update_config_toml_section_locked(self, section: str, payload: dict[str, Any]) -> list[str]:
         import tomllib
 
         import tomli_w

@@ -15,6 +15,7 @@ import {
 } from "../api.js";
 import { toast, toastError } from "../toast.js";
 import { confirmModal, RESTART_WARNING } from "../modal.js";
+import { syncPassFirst } from "./orchestrator.js";
 
 function dataOf(payload) {
   return payload && payload.data !== undefined ? payload.data : payload;
@@ -177,6 +178,7 @@ async function restartEngine() {
   try {
     await engineRestart();
     toast("Движок перезапускается", "success", 3500);
+    await syncPassFirst();
   } catch (err) {
     toastError(err);
   } finally {

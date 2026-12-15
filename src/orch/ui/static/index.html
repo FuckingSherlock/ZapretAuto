@@ -14,7 +14,7 @@
   <button class="icon-btn" id="btn-burger" title="Свернуть меню">☰</button>
   <div class="topbar-title">
     <span class="topbar-name">ZapretAuto</span>
-    <span class="topbar-version" id="app-version">v0.1.3</span>
+    <span class="topbar-version" id="app-version">v0.1.4</span>
   </div>
   <div class="topbar-right btns-inline">
     <span class="topbar-version" id="app-update-status" role="status"></span>
@@ -85,8 +85,39 @@
           <li data-state="running"><span class="lg lg-green">✅</span> RUNNING - лучшие стратегии</li>
           <li data-state="unlocked"><span class="lg lg-red">🔓</span> UNLOCKED - переобучение</li>
         </ul>
-        <div class="status-engines hidden" id="orch-engines">
-          <div class="status-engines-title">Экземпляры движка</div>
+        <div class="status-engines" id="orch-engines">
+          <div class="orch-switches">
+            <div class="orch-switch" id="engineRow-games" data-name="games">
+              <label class="engineToggle-label" for="engineToggle-games">
+                <button type="button" class="engineToggle" id="engineToggle-games" role="switch" disabled
+                        aria-checked="false" aria-labelledby="games-label" aria-describedby="engineState-games engineError-games">
+                  <span class="engineToggle-knob" aria-hidden="true"></span>
+                </button>
+                <span id="games-label">Игровой фильтр</span>
+              </label>
+              <div class="orch-switch-info">
+                <span class="engineState" id="engineState-games" role="status">Загрузка…</span>
+                <span class="engineError hidden" id="engineError-games"></span>
+                <button type="button" class="btn hidden" id="engines-retry">Повторить чтение</button>
+              </div>
+            </div>
+            <div class="orch-switch">
+              <label class="engineToggle-label" for="set-pass-first">
+                <button type="button" class="engineToggle" id="set-pass-first" role="switch" disabled
+                        aria-checked="false" aria-labelledby="pass-first-label"
+                        aria-describedby="pass-first-hint pass-first-status">
+                  <span class="engineToggle-knob" aria-hidden="true"></span>
+                </button>
+                <span id="pass-first-label">Pass First</span>
+              </label>
+              <span id="pass-first-hint" hidden data-tcp="Сначала без изменений только для TCP с известным PID, именем цели и двусторонним захватом. После сброса TCP (RST) до ответа у того же процесса есть 15 с на один повтор к той же цели по обычным правилам. Молчание не считается отказом. UDP, неизвестный PID и односторонние профили работают штатно.">Тумблер показывает сохранённый выбор.</span>
+              <div class="orch-switch-info">
+                <div id="pass-first-scope" hidden>Только TCP · UDP штатно</div>
+                <span id="pass-first-status" role="status">Загрузка…</span>
+                <button type="button" class="btn hidden" id="pass-first-retry">Повторить чтение</button>
+              </div>
+            </div>
+          </div>
           <div class="engines-rows" id="orch-engines-rows"></div>
         </div>
       </div>

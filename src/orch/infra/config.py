@@ -387,6 +387,8 @@ class AppConfig:
     dns_interval_sec: int = 60
     dns_pin_hosts: tuple[str, ...] = ()
     dns_pin_mismatched: bool = False
+    # [pass_first] independent of periodic Direct-first groups and probes.
+    pass_first_enabled: bool = False
     # [direct_first] (docs/probe-driven-learning.md §5.2): первая попытка за
     # период для целей перечисленных групп — всегда ``pass`` (direct),
     # независимо от закреплённой стратегии; не пустило — обычная ротация.
@@ -510,11 +512,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     raw: dict[str, Any] = {}
     if file_path.is_file():
         try:
-            with open(file_path, "rb") as handle:
-                loaded = tomllib.load(handle)
+            loaded = tomllib.loads(file_path.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict):
                 raw = loaded
-        except (OSError, tomllib.TOMLDecodeError):
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             raw = {}
     probes_raw = raw.get("probes") if isinstance(raw.get("probes"), dict) else {}
     # [probes.learning] — подсекция [probes]: параметры probe-learning живут
@@ -524,6 +525,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     locks_raw = raw.get("locks") if isinstance(raw.get("locks"), dict) else {}
     direct_ok_raw = raw.get("direct_ok") if isinstance(raw.get("direct_ok"), dict) else {}
     dns_raw = raw.get("dns") if isinstance(raw.get("dns"), dict) else {}
+    pass_first_raw = raw.get("pass_first") if isinstance(raw.get("pass_first"), dict) else {}
     direct_first_raw = (
         raw.get("direct_first") if isinstance(raw.get("direct_first"), dict) else {}
     )
@@ -665,6 +667,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         dns_interval_sec=_as_int(dns_raw.get("interval_sec"), 60, minimum=10, maximum=86400),
         dns_pin_hosts=_str_list(dns_raw.get("pin_hosts"), ()),
         dns_pin_mismatched=_as_bool(dns_raw.get("pin_mismatched"), False),
+        pass_first_enabled=pass_first_raw.get("enabled") is True,
         direct_first_groups=_group_names(direct_first_raw.get("groups")),
         direct_first_period_sec=_as_int(
             direct_first_raw.get("period_sec"), 600, minimum=1, maximum=86400

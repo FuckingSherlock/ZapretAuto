@@ -180,6 +180,14 @@ def create_app(
     def api_status() -> dict[str, Any]:
         return _invoke(svc.status)
 
+    @app.get("/api/pass-first")
+    def api_pass_first_status() -> dict[str, Any]:
+        return _invoke(svc.pass_first_status)
+
+    @app.put("/api/pass-first")
+    def api_pass_first_save(payload: Any = Body(default=None)) -> dict[str, Any]:
+        return _invoke(svc.pass_first_save, payload, bad_request_on_value_error=True)
+
     @app.post("/api/app/exit")
     def api_app_exit(request: Request) -> Any:
         """Закрыть приложение целиком (пункт меню трея; эндпоинт — для совместимости).

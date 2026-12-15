@@ -2,6 +2,7 @@
 
 import { $, el, esc, PHASES, debounce } from "../dom.js";
 import { engineStart, engineStop, getStatus, resetLearned, probesStatus, probesCheck, probeResultOf, getEngines, engineInstanceSetEnabled } from "../api.js";
+import { getPassFirst, putPassFirst } from "../api.js";
 import { state, subscribe } from "../events.js";
 import { toast, toastError } from "../toast.js";
 import { confirmReset } from "../modal.js";
@@ -365,6 +366,88 @@ function applyEngineStatus() {
 
 /* ---------------- Экземпляры движка ([engines]) ---------------- */
 
+// Настройка Pass First не зависит от режима экземпляров, статуса games или проб.
+// Никакой автоматической перезагрузки движка: PUT подтверждает только сохранение.
+let passFirstBusy = false;
+let refreshAfterRequest = false;
+
+function showPassFirstScope(confirmed) {
+  const hint = $("#pass-first-hint");
+  const scope = $("#pass-first-scope");
+  if (scope) scope.hidden = !confirmed;
+  hint.textContent = confirmed && hint.dataset.tcp ? hint.dataset.tcp : "Тумблер показывает сохранённый выбор.";
+  $("#set-pass-first").closest("label").title = hint.textContent;
+}
+
+function describePassFirst(data) {
+  const { runtime, active_instances: active, unsupported_instances: unsupported } = data;
+  const choice = value => value === true ? "вкл." : value === false ? "выкл." : "неизвестно.";
+  const states = {
+    on: "вкл.", off: "выкл.", stopped: "движок остановлен.",
+    mixed: "разные режимы.", unknown: "неизвестно.", unsupported: "нет подходящих профилей.",
+  };
+  // Старый API сообщает только сохранённый флаг. У него другие правила для UDP.
+  const currentApi = typeof runtime === "string" && Object.hasOwn(states, runtime) &&
+    active && typeof active === "object" && !Array.isArray(active) && Array.isArray(unsupported) &&
+    Object.values(active).every(flag => flag === null || typeof flag === "boolean") &&
+    unsupported.every(name => typeof name === "string" && active[name] === null);
+  showPassFirstScope(Boolean(currentApi));
+  const now = currentApi ? states[runtime] : states.unknown;
+  const parts = [`Сейчас: ${now} Сохранено: ${choice(data.enabled)}`];
+  if (data.restart_required) parts.push("Для применения перезапустите движок.");
+  if (currentApi) {
+    for (const [name, flag] of Object.entries(active)) {
+      const label = name === "single" ? "общий" : instanceLabel(name);
+      if (unsupported.includes(name)) parts.push(`${label}: нет двустороннего TCP.`);
+      else if (runtime === "mixed" || runtime === "unknown") parts.push(`${label}: ${choice(flag)}`);
+    }
+  }
+  return parts.join(" ");
+}
+
+export async function syncPassFirst(enabled = null) {
+  const saving = enabled !== null;
+  if (passFirstBusy) {
+    if (!saving) refreshAfterRequest = true;
+    return;
+  }
+  const toggle = $("#set-pass-first");
+  const status = $("#pass-first-status");
+  const retry = $("#pass-first-retry");
+  if (!toggle || !status || !retry) return;
+  passFirstBusy = true;
+  toggle.disabled = true;
+  retry.classList.add("hidden");
+  status.dataset.state = "pending";
+  status.textContent = saving ? "Сохранение…" : "Загрузка…";
+  try {
+    const result = await (saving ? putPassFirst(enabled) : getPassFirst());
+    const data = result?.data ?? result;
+    if (data?.ok === false || typeof data?.enabled !== "boolean" || typeof data.restart_required !== "boolean") {
+      throw new Error("Состояние Pass First неизвестно.");
+    }
+    if (saving && data.enabled !== enabled) throw new Error("Получено другое значение.");
+    toggle.setAttribute("aria-checked", String(data.enabled));
+    toggle.disabled = false;
+    status.dataset.state = data.restart_required ? "restart" : "saved";
+    status.textContent = describePassFirst(data);
+  } catch (err) {
+    // У таймаута PUT неизвестен результат: сверяемся чтением, не повторяем запись.
+    showPassFirstScope(false);
+    const detail = err.payload?.detail;
+    status.dataset.state = "error";
+    status.textContent = (saving ? "Сохранение не подтверждено. " : "") + "Сейчас: неизвестно. " +
+      (typeof detail === "string" ? detail : err.message);
+    retry.classList.remove("hidden");
+  } finally {
+    passFirstBusy = false;
+    if (refreshAfterRequest) {
+      refreshAfterRequest = false;
+      syncPassFirst();
+    }
+  }
+}
+
 /**
  * Модель состояния карточки «Экземпляры движка».
  *
@@ -383,14 +466,17 @@ function applyEngineStatus() {
  * откат на предыдущее состояние + toastError.
  */
 const enginesState = {
-  visible: false,   // фича [engines] включена — карточку показываем
   primary: null,    // имя primary-экземпляра («general»); своего тумблера у него нет
-  instances: {},    // name -> {enabled, running, pid, last_error, ...}
-  pending: {},      // name -> true, пока POST /api/engines/{name}/enable в полёте
+  instances: Object.create(null),
+  pending: Object.create(null), // name -> true, пока POST /api/engines/{name}/enable в полёте
+  reason: "Загрузка…",
+  retry: false,
 };
+let enginesRevision = 0;
+let lastInstanceRuns;
 
 /** Ссылки на DOM рядов: name -> {row, toggle, stateEl, errorEl} */
-const engineRowRefs = {};
+const engineRowRefs = Object.create(null);
 
 const INSTANCE_LABELS = { general: "общий", games: "игры" };
 
@@ -424,16 +510,13 @@ function isEnginesDisabledError(err) {
     .some((m) => text.includes(m));
 }
 
-/** Фича выключена или данных нет: карточку/тумблер скрываем целиком, без тоста. */
-function hideEnginesCard() {
-  enginesState.visible = false;
-  enginesState.instances = {};
+/** Даже в одиночном режиме сохраняем обе кнопки. Pass First не затрагиваем. */
+function unavailableEngines(reason, retry = false) {
+  enginesState.instances = Object.create(null);
   enginesState.primary = null;
-  for (const k of Object.keys(engineRowRefs)) delete engineRowRefs[k];
-  const rows = $("#orch-engines-rows");
-  if (rows) rows.innerHTML = "";
-  const card = $("#orch-engines");
-  if (card) card.classList.add("hidden");
+  enginesState.reason = reason;
+  enginesState.retry = retry;
+  renderEnginesCard();
 }
 
 /**
@@ -442,14 +525,36 @@ function hideEnginesCard() {
  * (инвариант в шапке секции).
  */
 function applyEnginesPayload(data) {
-  if (!data || typeof data !== "object" || data.enabled === false) { hideEnginesCard(); return; }
-  const instances = data.instances;
-  if (!instances || typeof instances !== "object" || !Object.keys(instances).length) { hideEnginesCard(); return; }
-  enginesState.visible = true;
+  enginesRevision++;
+  // У games и других дополнительных экземпляров свой цикл запуска, независимо
+  // от PID основного. Не делаем GET на каждое событие или перестановку ключей.
+  const runs = JSON.stringify([data?.enabled, data?.primary,
+    Object.keys(data?.instances ?? {}).sort().map(name => {
+      const inst = data.instances[name];
+      return [name, inst?.running, inst?.pid, inst?.log_id];
+    }),
+  ]);
+  if (lastInstanceRuns !== undefined && lastInstanceRuns !== runs) syncPassFirst();
+  lastInstanceRuns = runs;
+  if (data?.enabled === false) return unavailableEngines("Один общий движок");
+  const instances = data?.instances;
+  if (data?.enabled !== true || !instances || typeof instances !== "object" ||
+      Array.isArray(instances) || !Object.keys(instances).length) {
+    return unavailableEngines("Нет данных о движках", true);
+  }
   enginesState.primary = data.primary ? String(data.primary) : "general";
+  const next = Object.create(null);
   for (const [name, inst] of Object.entries(instances)) {
-    if (enginesState.pending[name]) continue; // SSE не перезаписывает экземпляр, пока его запрос в полёте
-    enginesState.instances[name] = inst && typeof inst === "object" ? { ...inst } : {};
+    next[name] = enginesState.pending[name] ? enginesState.instances[name] : inst;
+  }
+  enginesState.instances = next;
+  enginesState.retry = false;
+  enginesState.reason = "";
+  if (!Object.hasOwn(instances, "games")) enginesState.reason = "Нет игрового экземпляра";
+  else if (enginesState.primary === "games") enginesState.reason = "Управляется общей кнопкой";
+  else if (typeof instances.games?.enabled !== "boolean" || typeof instances.games.running !== "boolean") {
+    enginesState.reason = "Нет статуса игрового фильтра";
+    enginesState.retry = true;
   }
   renderEnginesCard();
 }
@@ -505,14 +610,29 @@ function updateEngineRow(name) {
 
 /** Перерисовать карточку: создать/удалить ряды по списку экземпляров, обновить остальные. */
 function renderEnginesCard() {
-  const card = $("#orch-engines");
   const rowsBox = $("#orch-engines-rows");
-  if (!card || !rowsBox) return;
-  if (!enginesState.visible) { hideEnginesCard(); return; }
-  card.classList.remove("hidden");
-  const names = orderedInstanceNames(Object.keys(enginesState.instances), enginesState.primary);
+  if (!rowsBox) return;
+  const game = engineRowRefs.games;
+  if (game) {
+    const reason = enginesState.reason;
+    $("#engines-retry").classList.toggle("hidden", !enginesState.retry);
+    game.row.title = reason || "Изменение запускает или останавливает только игровой экземпляр и сохраняется сразу.";
+    if (reason) {
+      game.toggle.disabled = true;
+      game.toggle.setAttribute("aria-checked", "false");
+      game.stateEl.textContent = reason;
+      game.stateEl.dataset.state = enginesState.retry ? "error" : "unavailable";
+      game.errorEl.textContent = "";
+      game.errorEl.classList.add("hidden");
+    } else {
+      updateEngineRow("games");
+    }
+  }
+  // Соседние тумблеры стабильны: SSE меняет только их значения, не меняет фокус.
+  const names = orderedInstanceNames(Object.keys(enginesState.instances), enginesState.primary)
+    .filter(name => name !== "games");
   for (const name of Object.keys(engineRowRefs)) {
-    if (!names.includes(name)) {
+    if (name !== "games" && !names.includes(name)) {
       engineRowRefs[name].row.remove();
       delete engineRowRefs[name];
     }
@@ -529,8 +649,10 @@ function renderEnginesCard() {
 
 /** Клик по тумблеру: optimistic → подтверждение/откат (модель в шапке секции). */
 async function onEngineInstanceToggle(name) {
-  if (enginesState.pending[name]) return;
-  const inst = enginesState.instances[name] || {};
+  const inst = enginesState.instances[name];
+  if (enginesState.pending[name] || typeof inst?.enabled !== "boolean" ||
+      name === enginesState.primary || (name === "games" && enginesState.reason)) return;
+  enginesRevision++;
   const next = !inst.enabled;
   enginesState.pending[name] = true;
   // Optimistic: тумблер сразу в новое положение и заблокирован на время запроса.
@@ -543,30 +665,74 @@ async function onEngineInstanceToggle(name) {
   try {
     const payload = await engineInstanceSetEnabled(name, next, true); // persist=true → config.toml
     // Источник истины — ответ сервера: применяем engine как есть.
-    const engine = payload && payload.engine && typeof payload.engine === "object" ? payload.engine : null;
-    if (engine) enginesState.instances[name] = { ...inst, ...engine, name };
+    const engine = (payload?.data ?? payload)?.engine;
+    if (engine?.enabled !== next || typeof engine.running !== "boolean") {
+      throw new Error("Состояние экземпляра не подтверждено");
+    }
+    if (!enginesState.instances[name]) return;
+    enginesState.instances[name] = { ...inst, ...engine, name };
     toast(`Экземпляр «${title}» ${next ? "включён" : "выключен"} — сохранено в config.toml`, "success", 3500);
   } catch (err) {
-    toastError(err); // откат — ниже, из прежнего состояния
+    toastError(err);
+    // Сохранение и запуск на сервере могут завершиться по-разному.
+    // После ошибки проверим результат, не повторяя мутацию.
+    if (name === "games") unavailableEngines("Проверка статуса…");
+    reloadEngines();
   } finally {
     delete enginesState.pending[name];
     renderEnginesCard(); // подтвердить по ответу сервера или откатить на предыдущее состояние
+    syncPassFirst(); // POST мог изменить состав работающих движков даже при потере SSE.
   }
 }
 
-/** Первичная загрузка карточки: GET /api/engines (один раз при init страницы). */
+/** Поздний GET не может затереть более свежий SSE-статус или изменение. */
 async function reloadEngines() {
+  const revision = ++enginesRevision;
+  const retry = $("#engines-retry");
+  if (retry) retry.disabled = true;
   try {
     const payload = await getEngines();
-    const data = payload && typeof payload === "object" && payload.data && typeof payload.data === "object"
-      ? payload.data
-      : payload;
-    applyEnginesPayload(data);
+    if (revision === enginesRevision) applyEnginesPayload(payload?.data ?? payload);
   } catch (err) {
-    // Фича выключена (400 «…выключено…») — карточку просто не показываем, без тоста.
-    hideEnginesCard();
-    if (!isEnginesDisabledError(err)) toastError(err);
+    if (revision !== enginesRevision) return;
+    if (isEnginesDisabledError(err)) unavailableEngines("Один общий движок");
+    else unavailableEngines("Статус движков недоступен", true);
+  } finally {
+    if (retry) retry.disabled = false;
   }
+}
+
+function initControlSwitches() {
+  const gameToggle = $("#engineToggle-games");
+  if (gameToggle) {
+    engineRowRefs.games = {
+      row: $("#engineRow-games"), toggle: gameToggle,
+      stateEl: $("#engineState-games"), errorEl: $("#engineError-games"),
+    };
+    gameToggle.addEventListener("click", () => onEngineInstanceToggle("games"));
+    $("#engines-retry").addEventListener("click", reloadEngines);
+  }
+  const passToggle = $("#set-pass-first");
+  if (passToggle) {
+    passToggle.closest("label").title = $("#pass-first-hint").textContent;
+    passToggle.addEventListener("click", () => {
+      syncPassFirst(passToggle.getAttribute("aria-checked") !== "true");
+    });
+    $("#pass-first-retry").addEventListener("click", () => syncPassFirst());
+    syncPassFirst();
+  }
+  reloadEngines();
+  let lastRun;
+  subscribe("status", (status) => {
+    if (typeof status?.running !== "boolean") return;
+    const run = status.running ? String(status.pid ?? "running") : "stopped";
+    if (lastRun !== undefined && lastRun !== run) syncPassFirst();
+    lastRun = run;
+  });
+  subscribe("reconnect", () => {
+    reloadEngines();
+    syncPassFirst();
+  });
 }
 
 /* ---------------- Команды ---------------- */
@@ -852,5 +1018,5 @@ export function initOrchestrator() {
   applyEngineStatus();
   rerender();
   reloadDirectCard();
-  reloadEngines();
+  initControlSwitches();
 }

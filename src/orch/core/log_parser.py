@@ -33,6 +33,18 @@ class Patterns:
     # packet: id=2079 len=40 inbound IPv6=0 ...
     packet = re.compile(r"packet: id=(\d+) len=(\d+) (inbound|outbound)")
 
+    packet_ips = re.compile(r"IP[46]: \[?([0-9a-fA-F.:]+)\]? => \[?([0-9a-fA-F.:]+)\]? proto=")
+    # Отдельный неполный разбор IPv6 только для журнала. Полный dpi_desync
+    # участвует в атрибуции процесса и обучении: не меняем его контракт.
+    rotation_desync = re.compile(
+        r"dpi desync src=\[?([0-9a-fA-F.:]+)\]?:\d+ dst=\[?([0-9a-fA-F.:]+)\]?:\d+"
+        r".*?\bconnection_proto=(\w+)\b"
+    )
+    rotation_key = re.compile(
+        r"LUA: automate: host record key 'autostate\."
+        r"(http|tls|quic|udp|stun|discord|wireguard|dht|dns|mtproto|unknown)\.(?:udp )?([^']+)'"
+    )
+
     # IP4: 64.233.162.198 => 192.168.1.100 proto=tcp ttl=116 sport=443 dport=55666 flags=R
     ip4_tcp = re.compile(r"IP4: ([\d.]+) => ([\d.]+) proto=tcp ttl=(\d+) sport=(\d+) dport=(\d+) flags=(\S+)")
 
@@ -376,6 +388,54 @@ def ip_to_subnet16(ip: str) -> str:
     return ip
 
 
+@dataclass(slots=True)
+class _RotationFrame:
+    """Контекст только для журнала, не для обучения.
+
+    У ROTATE нет собственного адреса. winws2 пишет один блок от packet: id=…
+    до reinject/drop. Внутри него новый host record открывает новое срабатывание.
+    Номер профиля, кэш IP→имя и последняя цель другого пакета не доказательства.
+    """
+    inbound: bool
+    ip: str | None = None
+    connection_proto: str | None = None
+    host: str | None = None
+    proto: str | None = None
+    failed: bool = False
+
+    def forget_target(self) -> None:
+        self.host = self.proto = None
+        self.failed = False
+
+    def connection(self, src: str, dst: str, proto: str | None = None) -> None:
+        self.forget_target()
+        self.ip = src if self.inbound else dst
+        self.connection_proto = proto
+
+    def record(self, line: str) -> None:
+        self.forget_target()
+        key = Patterns.rotation_key.match(line)
+        if key:
+            self.proto = key[1]
+            self.host = nld_cut(key[2], 2)
+
+    def failure(self, host: str, tag: str | None) -> None:
+        # Используем тот же ключ, что у FAIL, но только явный тег из этой
+        # строки. FAIL без тега мог унаследовать протокол из общего кэша.
+        proto = tag.lower() if tag else None
+        if (
+            self.failed
+            or (self.host and self.host != host)
+            or (self.proto and proto and self.proto != proto)
+        ):
+            # Два возможных исхода без новой границы или противоречие:
+            # лучше один IP, чем чужая группа.
+            self.host = self.proto = None
+        else:
+            self.host, self.proto = host, proto or self.proto
+        self.failed = True
+
+
 class LogParser:
     """
     Парсер логов winws2 с отслеживанием состояния.
@@ -393,6 +453,7 @@ class LogParser:
 
     def reset(self):
         """Сбрасывает состояние парсера"""
+        self._rotation: _RotationFrame | None = None
         # Текущий контекст пакета
         self.current_host: Optional[str] = None
         self.current_ip: Optional[str] = None
@@ -524,11 +585,38 @@ class LogParser:
         if not line:
             return None
 
+        # Новый пакет (даже при пропуске конца предыдущего), reinject,
+        # drop и начало другой сессии разрывают привязку безусловно.
+        if line.startswith(("packet:", "=== ", "windivert initialized")):
+            header = Patterns.packet.match(line)
+            self._rotation = _RotationFrame(header[3] == "inbound") if header else None
+            return None
+
+        frame = self._rotation
+        if frame:
+            if line.startswith(("IP4: ", "IP6: ")):
+                pair = Patterns.packet_ips.match(line)
+                if pair:
+                    frame.connection(pair[1], pair[2])
+                else:
+                    self._rotation = frame = None
+            elif line.startswith("LUA: automate: host record key"):
+                frame.record(line)
+            elif line.startswith((
+                "desync profile search ", "using cached desync profile ",
+                "LUA: strategy-stats: APPLIED ", "LUA: automate: success detected",
+                "LUA: circular_quality: current strategy ", "LUA: circular: current strategy ",
+                "LUA: slm_quality: RESET", "LUA: slm_quality: LOCK", "LUA: slm_quality: UNLOCK",
+            )):
+                frame.forget_target()
+
         # === TCP Profile Search ===
         # desync profile search for tcp ip=... port=443 l7proto=tls hostname='youtube.com'
         m = Patterns.tcp_profile_search.search(line)
         if m:
             ip, port, l7proto, hostname = m.groups()
+            if frame:
+                frame.ip, frame.connection_proto = ip, l7proto
             self.current_ip = ip
             self.current_port = int(port)
             self.current_proto = "tcp"
@@ -557,6 +645,8 @@ class LogParser:
         m = Patterns.udp_profile_search.search(line)
         if m:
             ip, port, l7proto = m.groups()
+            if frame:
+                frame.ip, frame.connection_proto = ip, l7proto
             self.current_ip = ip
             self.current_port = int(port)
             self.current_proto = "udp"
@@ -655,6 +745,8 @@ class LogParser:
         m = Patterns.dpi_desync.search(line)
         if m:
             src_ip, dst_ip, conn_proto = m.group(1), m.group(3), m.group(5)
+            if frame:
+                frame.connection(src_ip, dst_ip, conn_proto)
             pid, proc = _desync_attribution(m.group("pid"))
             self.current_l7proto = conn_proto
             if self.current_profile >= 3:
@@ -671,6 +763,13 @@ class LogParser:
                 proc=proc,
                 raw_line=line
             )
+
+        if frame and line.startswith("dpi desync src="):
+            fallback = Patterns.rotation_desync.match(line)
+            if fallback:
+                frame.connection(fallback[1], fallback[2], fallback[3])
+            else:
+                self._rotation = frame = None
 
         # === UDP Protocol Success Detector ===
         # LUA: udp_protocol_success_detector: QUIC (QUIC_SHORT_HEADER) - SUCCESS
@@ -872,6 +971,8 @@ class LogParser:
         # Groups: 1=protocol (tls/quic/unknown/discord/None), 2=hostname, 3=strategy, 4=successes, 5=total
         m = Patterns.success.search(line)
         if m:
+            if frame:
+                frame.forget_target()
             proto_from_log, hostname, strat, successes, total = m.groups()
             host_key = nld_cut(hostname, 2)
 
@@ -944,6 +1045,9 @@ class LogParser:
                     proto = "udp"
                     host_key = hostname  # Для UDP НЕ режем IP
 
+            if frame:
+                frame.failure(host_key, proto_from_log)
+
             # Учим кэш ip→hostname (см. SUCCESS)
             if (
                 self.current_ip
@@ -968,11 +1072,19 @@ class LogParser:
         m = Patterns.rotate.search(line) or Patterns.cq_rotate.search(line)
         if m:
             new_strat = int(m.group(1))
-            # НЕ обновляем last_applied! Только APPLIED должен это делать
+            # Никогда не запрашиваем current_host / host_to_proto: на общем
+            # IP там может остаться другой сайт. Привязка одноразовая.
+            host = frame.host if frame else None
+            ip = frame.ip if frame and not host else None
+            proto = (frame.proto or frame.connection_proto) if frame else None
+            if frame:
+                frame.forget_target()
             return ParsedEvent(
                 event_type=EventType.ROTATE,
                 strategy=new_strat,
-                hostname=self.current_host,
+                hostname=host,
+                ip=ip,
+                l7proto=proto or "unknown",
                 raw_line=line
             )
 

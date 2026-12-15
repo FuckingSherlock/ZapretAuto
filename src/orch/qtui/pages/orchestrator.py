@@ -19,16 +19,10 @@
 - расшифровка «strategy N» в строках лога (LOCKED/APPLIED/лок-heartbeat):
   orch.core.strategy_describe по рабочей копии конфига, кэш (askey, N),
   вызов через call_service, сброс кэша на старте движка;
-- экземпляры движка ([engines], docs/engine-instances.md): ОДИН тумблер
-  «Игровой фильтр» (у «games») в строке master-кнопок карточки статуса
-  (рядом с «Запуск/Остановка» и коротким статусом games: работает · PID /
-  остановлен / ошибка): включение тумблера — старт/стоп экземпляра поверх
-  неизменного «general», персист в config.toml по умолчанию; per-instance
-  кнопок нет — primary «general» управляется только мастером
-  «Запуск/Остановка», тумблера у него нет: его состояние — топ-статус.
-  Метка экземпляра в каждой строке лога (колонка 2) и фильтр
-  «все / общий / игры» в колонке фильтров. Выключенная фича (400 от
-  /api/engines) — тумблер скрыт целиком, без ошибки и пояснения в статусе.
+- В «Статусе обучения» соседствуют независимые «Игровой фильтр» и Pass First.
+  Игровой экземпляр управляется отдельно, primary — только мастер-кнопкой.
+  Без раздельного режима или данных о games первый переключатель недоступен.
+  Pass First меняет только сохранённый выбор, без автоматического рестарта.
 
 Контракт стыка (pages/__init__.py): create_page(bridge, call_service);
 bridge — QObject с сигналами status/log/error/lock/unlock/probe_result/
@@ -79,21 +73,25 @@ PHASES: dict[str, tuple[str, str]] = {
 }
 
 # js: PROTO_OTHER_RE — «прочие» протоколы для чипа «UDP/др.»
-PROTO_OTHER_RE = re.compile(r"\[(UDP|QUIC|STUN|DISCORD|WIREGUARD|DNS|MTPROTO|UNKNOWN)\]")
+PROTO_OTHER_RE = re.compile(r"\[(UDP|QUIC|STUN|DISCORD|WIREGUARD|DNS|MTPROTO|DHT|UNKNOWN)\]")
 
 # orchestrator.js: hostFromFailLine — хост из «✗ FAIL: host:443 strategy=…»
 RE_FAIL_HOST = re.compile(r"FAIL:\s*(\S+?)(?::\d+)?(?=\s+strategy=)")
 
-# orchestrator.js: hostFromLine — хост для группировки (исходы/локи/APPLIED/heartbeat)
-RE_OUTCOME_HOST = re.compile(r"[✗✓] (?:SUCCESS|FAIL): (\S+?)(?::\d+)? strategy=")
-RE_LOCKED_HOST = re.compile(r"🔒 LOCKED: (\S+?)(?::\d+)? = strategy")
-RE_UNLOCKED_HOST = re.compile(r"🔓 UNLOCKED: (\S+?)(?::\d+)? - ")
-RE_APPLIED_HOST = re.compile(r"APPLIED: (\S+) = strategy")
-RE_HEARTBEAT_HOST = re.compile(r"🔁 лок: (\S+) = strategy")
+# У события может быть ключ сервиса («discord voice»), не DNS-хост для ⚡.
+# Как в orchestrator.js, читаем поле до разделителя, не до первого пробела.
+RE_HEARTBEAT = re.compile(r"🔁 лок: (\S.*?) = strategy (?:\d+|\?)(?: ×(\d+))?")
+GROUP_PATTERNS = (
+    re.compile(r"[✗✓] (?:SUCCESS|FAIL): (\S.*?)(?P<port>:\d+)? strategy="),
+    re.compile(r"🔒 LOCKED: (\S.*?)(?P<port>:\d+)? = strategy"),
+    re.compile(r"🔓 UNLOCKED: (\S.*?)(?P<port>:\d+)? - "),
+    re.compile(r"APPLIED: (\S.*?) (?:= strategy|\d+ → \d+)"),
+    re.compile(r"(?:🔄 |^\[\d{2}:\d{2}:\d{2}\] \[[A-Z]+\] )Strategy rotated to \d+ \(([^()\s][^()]*)\)$"),
+    RE_HEARTBEAT,
+)
 
 # orchestrator.js: groupStats — агрегаты бейджей группы
 RE_LOCK_X = re.compile(r"· лок ×(\d+)")
-RE_HEARTBEAT = re.compile(r"🔁 лок: \S+ = strategy \d+(?: ×(\d+))?")
 RE_PROTO_TAG = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] \[([A-Za-z]+)\]")
 
 # Процесс-инициатор соединения (docs/process-attribution.md §4): базовое поле
@@ -331,21 +329,15 @@ def host_from_line(line: str | None) -> str | None:
     """js: hostFromLine — хост строки для группировки (исходы, локи, APPLIED, лок-heartbeat)."""
     if not line:
         return None
-    m = RE_OUTCOME_HOST.search(line)
-    if m:
-        return m.group(1)
-    m = RE_LOCKED_HOST.search(line)
-    if m:
-        return m.group(1)
-    m = RE_UNLOCKED_HOST.search(line)
-    if m:
-        return m.group(1)
-    m = RE_APPLIED_HOST.search(line)
-    if m:
-        return m.group(1)
-    m = RE_HEARTBEAT_HOST.search(line)
-    if m:
-        return m.group(1)
+    for pattern in GROUP_PATTERNS:
+        m = pattern.search(line)
+        if m:
+            key = m.group(1)
+            # У UDP нет суффикса порта: последние цифры IPv6 — часть ключа.
+            port = m.groupdict().get("port")
+            if port and ":" in key and not key.endswith("]") and not re.search(r"\[(?:HTTP|TLS)\]", line):
+                key += port
+            return " ".join(key.split())
     return None
 
 
@@ -391,8 +383,8 @@ def group_stats(lines: list[str]) -> dict[str, Any]:
         # heartbeat-лок раннера «🔁 лок: host = strategy N ×M» — отдельный паттерн
         hb = RE_HEARTBEAT.search(line)
         if hb:
-            if hb.group(1):
-                locked += int(hb.group(1))
+            if hb.group(2):
+                locked += int(hb.group(2))
             else:
                 locked_marked = True
         pm = RE_PROTO_TAG.match(line)
@@ -426,7 +418,7 @@ def build_groups(lines: list[str]) -> list[dict[str, Any]]:
     groups: list[dict[str, Any]] = []
     for line in lines:
         host = host_from_line(line)
-        if groups and host and groups[-1]["host"] == host:
+        if groups and host and (groups[-1]["host"] or "").lower() == host.lower():
             groups[-1]["lines"].append(line)
         else:
             groups.append({"host": host, "lines": [line]})
@@ -623,12 +615,6 @@ class OrchestratorPage(QtWidgets.QWidget):
         card_title.setFont(ct_f)
         head.addWidget(card_title)
         head.addStretch(1)
-        # Тумблер «Игровой фильтр» ([engines]) — в строке master-кнопок:
-        # games стартует/стопится отдельным экземпляром поверх общего фильтра,
-        # состояние — короткой меткой рядом с чекбоксом. Фича выключена
-        # (400 от /api/engines) — контейнер скрыт целиком, ничего лишнего.
-        self._engines_toggle_host = self._build_engines_toggle_host()
-        head.addWidget(self._engines_toggle_host)
         # Кнопки — с векторными иконками (QIcon), текст без эмодзи-глифов.
         self._btn_engine_toggle = QtWidgets.QPushButton("Запуск")
         self._btn_engine_toggle.setObjectName("btnEngineToggle")
@@ -643,6 +629,9 @@ class OrchestratorPage(QtWidgets.QWidget):
         self._btn_relearn.clicked.connect(self._relearn)
         head.addWidget(self._btn_relearn)
         card_layout.addLayout(head)
+        # Собственный ряд не раздвигает мастер-кнопки даже при узком окне.
+        self._engines_toggle_host = self._build_engines_toggle_host()
+        card_layout.addWidget(self._engines_toggle_host)
 
         # Диагноз фазы: иконка + текст + пилюля статуса движка
         diag_row = QtWidgets.QHBoxLayout()
@@ -791,26 +780,137 @@ class OrchestratorPage(QtWidgets.QWidget):
     # ------------------------------------------- экземпляры движка ([engines]) ---
 
     def _build_engines_toggle_host(self) -> QtWidgets.QWidget:
-        """Контейнер тумблера «Игровой фильтр» в строке master-кнопок статуса.
-
-        Без отдельной карточки: ОДИН чекбокс + короткий статус экземпляра
-        (работает · PID N / остановлен / ошибка) — рядом с «Запуск/Остановка».
-        Мастер «Запуск/Остановка» включает zapret целиком: «general» (весь
-        трафик минус игровые порты) поднимается всегда; тумблер у «games» —
-        старт/стоп игрового экземпляра поверх неизменного общего фильтра.
-        Строки primary не показываем вовсе: его состояние — топ-статус мастера.
-
-        Фича ``[engines]`` по умолчанию выключена: ручки /api/engines отвечают
-        400 — тогда контейнер скрыт целиком (без ошибки и пояснения в статусе).
-        Ряды пересобираются из ответа сервиса, ничего не выдумываем.
-        """
+        """Две независимые колонки: обновление games не пересоздаёт Pass First."""
         host = QtWidgets.QWidget()
         host.setObjectName("enginesToggleHost")
-        self._engines_rows_box = QtWidgets.QVBoxLayout(host)
-        self._engines_rows_box.setContentsMargins(0, 0, 0, 0)
+        row = QtWidgets.QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(24)
+        self._engines_rows_box = QtWidgets.QVBoxLayout()
         self._engines_rows_box.setSpacing(4)
-        host.setVisible(False)
+        self._engines_rows_box.setAlignment(QtCore.Qt.AlignTop)
+        row.addLayout(self._engines_rows_box)
+        self._add_unavailable_games("Загрузка…")
+
+        self._pass_first = QtWidgets.QCheckBox("Pass First")
+        self._pass_first.setObjectName("set-pass-first")
+        hint = (
+            "Сначала без изменений только для TCP с известным PID, именем цели и двусторонним захватом. "
+            "После сброса TCP (RST) до ответа у того же процесса есть 15 с на один повтор "
+            "к той же цели по обычным правилам. Молчание не считается отказом. "
+            "UDP, неизвестный PID и односторонние профили работают штатно."
+        )
+        self._pass_first.setToolTip(hint)
+        self._pass_first.setAccessibleDescription(hint)
+        self._pass_first_saved = False
+        self._pass_first_busy = False
+        self._pass_first_active: tuple[Any, ...] | None = None
+        self._pass_first_status = QtWidgets.QLabel()
+        self._pass_first_status.setObjectName("pass-first-status")
+        self._pass_first_status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._pass_first_status.setWordWrap(True)
+        self._pass_first_retry = QtWidgets.QPushButton("Повторить чтение")
+        self._pass_first_retry.setObjectName("pass-first-retry")
+        self._pass_first_refresh = False
+        self._pass_first.setEnabled(False)
+        self._pass_first_retry.hide()
+        self._pass_first.clicked.connect(lambda checked: self._sync_pass_first(checked))
+        self._pass_first_retry.clicked.connect(lambda: self._sync_pass_first())
+        pass_column = QtWidgets.QVBoxLayout()
+        pass_column.setSpacing(2)
+        pass_column.setAlignment(QtCore.Qt.AlignTop)
+        pass_column.addWidget(self._pass_first)
+        pass_column.addWidget(self._pass_first_status)
+        pass_column.addWidget(self._pass_first_retry, 0, QtCore.Qt.AlignLeft)
+        row.addLayout(pass_column, 1)
         return host
+
+    def _add_unavailable_games(self, reason: str, *, retry: bool = False) -> None:
+        """Пояснение вместо скрытия. У заглушки нет обработчика записи."""
+        block = QtWidgets.QWidget()
+        box = QtWidgets.QVBoxLayout(block)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        toggle = QtWidgets.QCheckBox("Игровой фильтр")
+        toggle.setObjectName("engineToggle-games")
+        toggle.setEnabled(False)
+        toggle.setAccessibleDescription(reason)
+        box.addWidget(toggle)
+        label = QtWidgets.QLabel(reason)
+        label.setObjectName("engineState-games")
+        box.addWidget(label)
+        if retry:
+            button = QtWidgets.QPushButton("Повторить чтение")
+            button.setObjectName("engineRetry-games")
+            button.clicked.connect(lambda: self._reload_engines())
+            box.addWidget(button)
+        self._engines_rows_box.addWidget(block)
+
+    @staticmethod
+    def _pass_first_text(data: dict[str, Any]) -> str:
+        """Галочка — выбор для запуска, активный режим сообщает только сервис."""
+        runtime = data.get("runtime")
+        modes = {
+            "on": "вкл",
+            "off": "выкл",
+            "mixed": "разные режимы",
+            "stopped": "движок остановлен",
+            "unsupported": "нет подходящих экземпляров",
+        }
+        current = modes.get(runtime, "неизвестно") if isinstance(runtime, str) else "неизвестно"
+        saved = "вкл." if data["enabled"] else "выкл."
+        text = f"Сейчас: {current}. Сохранено: {saved}"
+        if data["restart_required"]:
+            text += " Для применения перезапустите движок."
+        if isinstance(runtime, str) and (runtime in modes or runtime == "unknown"):
+            text += "\nТолько TCP · UDP штатно"
+        return text
+
+    def _sync_pass_first(self, enabled: bool | None = None) -> None:
+        """Отдельная настройка: показываем только подтверждённое сервисом значение."""
+        if self._pass_first_busy:
+            if enabled is None:
+                self._pass_first_refresh = True
+            return
+        self._pass_first_busy = True
+        saving = enabled is not None
+        self._pass_first.setEnabled(False)
+        self._pass_first.setChecked(self._pass_first_saved)
+        self._pass_first_retry.hide()
+        self._pass_first_status.setText("Сохранение…" if saving else "Загрузка…")
+
+        def _op() -> dict[str, Any]:
+            svc = _service_factory()
+            return svc.pass_first_save({"enabled": enabled}) if saving else svc.pass_first_status()
+
+        def _error(text: str) -> None:
+            self._pass_first_busy = False
+            prefix = "Сохранение не подтверждено. " if saving else ""
+            self._pass_first_status.setText(prefix + (str(text).strip() or "Нет данных").splitlines()[0])
+            self._pass_first_retry.show()
+            self._pass_first_refresh = False
+
+        def _done(payload: Any) -> None:
+            data = self._payload_data(payload)
+            if (
+                not isinstance(data, dict)
+                or data.get("ok") is False
+                or not isinstance(data.get("enabled"), bool)
+                or not isinstance(data.get("restart_required"), bool)
+                or (saving and data["enabled"] is not enabled)
+            ):
+                _error("Состояние Pass First неизвестно.")
+                return
+            self._pass_first_busy = False
+            self._pass_first_saved = data["enabled"]
+            self._pass_first.setChecked(self._pass_first_saved)
+            self._pass_first.setEnabled(True)
+            self._pass_first_status.setText(self._pass_first_text(data))
+            if self._pass_first_refresh:
+                self._pass_first_refresh = False
+                self._sync_pass_first()
+
+        self._call_service(_op, _done, _error)
 
     def _make_engine_row(
         self, name: str, engine: Any, primary: str | None
@@ -818,9 +918,8 @@ class OrchestratorPage(QtWidgets.QWidget):
         """Компактный ряд не-primary экземпляра: ОДИН чекбокс + статус/ошибка.
 
         Primary («general») ряда не имеет вовсе (None): он управляется
-        мастером «Запуск/Остановка», его состояние — топ-статус (решение
-        пользователя: один тумблер в строке статуса, без карточки и лишних
-        строк). Per-instance кнопок Старт/Стоп/Рестарт нет: включение
+        мастером «Запуск/Остановка», его состояние — топ-статус.
+        Per-instance кнопок Старт/Стоп/Рестарт нет: включение
         тумблера и есть старт/стоп экземпляра поверх неизменного общего
         фильтра (docs/engine-instances.md «Постоянное деление»).
         """
@@ -835,9 +934,9 @@ class OrchestratorPage(QtWidgets.QWidget):
 
         row = QtWidgets.QWidget()
         row.setObjectName(f"engineRow-{name}")
-        lay = QtWidgets.QHBoxLayout(row)
+        lay = QtWidgets.QVBoxLayout(row)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(2)
 
         toggle_text = {"games": "Игровой фильтр"}.get(name) or title
         toggle = QtWidgets.QCheckBox(toggle_text)
@@ -1221,7 +1320,23 @@ class OrchestratorPage(QtWidgets.QWidget):
         st = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
         if not isinstance(st, dict):
             return
+        previous = self._status or {}
         self._status = st
+        engines = st.get("engines")
+        instances = engines.get("instances") if isinstance(engines, dict) else None
+        changed = False
+        if isinstance(instances, dict):
+            active = tuple(sorted(
+                (str(name), spec.get("pid")) for name, spec in instances.items()
+                if isinstance(spec, dict) and spec.get("running")
+            ))
+            changed = active != self._pass_first_active
+            self._pass_first_active = active
+        primary_changed = st.get("phase") in ("running", "stopped") and (
+            st.get("phase") != previous.get("phase") or st.get("pid") != previous.get("pid")
+        )
+        if self._engines_loaded_once and (changed or primary_changed):
+            self._sync_pass_first()
         if st.get("running") is False and st.get("phase") == "stopped":
             self._phase = "idle"
         # Конфиг движка пересобирается при каждом старте (priors-перестановка
@@ -1233,7 +1348,6 @@ class OrchestratorPage(QtWidgets.QWidget):
         self._last_engine_phase = phase if isinstance(phase, str) else None
         # Экземпляры движка ([engines]): статус уже содержит их состояния —
         # отдельный запрос не нужен (никаких новых опросов сверх bridge).
-        engines = st.get("engines")
         if isinstance(engines, dict):
             self._apply_engines_payload(engines)
         self._apply_engine_status()
@@ -1890,10 +2004,11 @@ class OrchestratorPage(QtWidgets.QWidget):
         near_bottom = self._is_log_near_bottom()
         host = host_from_line(line)
         ref = self._last_group_ref
-        if host and ref and ref["host"] == host and ref.get("kind") == "line":
+        same_key = host and ref and ref["host"].lower() == host.lower()
+        if same_key and ref.get("kind") == "line":
             # Вторая строка того же домена: plain line → стак, инкрементально
             self._promote_line_to_group(ref, line)
-        elif host and ref and ref["host"] == host:
+        elif same_key:
             # Продолжение группы: ребёнок + обновление бейджей
             ref["item"].addChild(self._make_line_item(line))
             c = ref["counts"]
@@ -1909,8 +2024,8 @@ class OrchestratorPage(QtWidgets.QWidget):
             # Heartbeat-лок «🔁 лок: host = strategy N ×M» — тот же счётчик бейджа
             hb = RE_HEARTBEAT.search(line)
             if hb:
-                if hb.group(1):
-                    c["locked"] += int(hb.group(1))
+                if hb.group(2):
+                    c["locked"] += int(hb.group(2))
                 else:
                     c["locked_marked"] = True
             self._update_group_badges(ref)
@@ -2233,6 +2348,7 @@ class OrchestratorPage(QtWidgets.QWidget):
         событию и по bridge.status (ключ ``engines`` в /api/status).
         """
         super().showEvent(event)
+        self._sync_pass_first()
         if not self._engines_loaded_once:
             self._engines_loaded_once = True
             self._reload_engines()
@@ -2253,36 +2369,23 @@ class OrchestratorPage(QtWidgets.QWidget):
         return payload
 
     def _on_engines_loaded(self, payload: Any) -> None:
-        """Ответ /api/engines: enabled=false (или пусто) — тумблер скрыт, иначе ряды."""
-        data = self._payload_data(payload)
-        if not isinstance(data, dict) or data.get("enabled") is False:
-            self._show_engines_disabled()
-            return
-        instances = data.get("instances")
-        if not isinstance(instances, dict) or not instances:
-            self._show_engines_disabled()
-            return
-        self._apply_engines_payload(data)
+        self._apply_engines_payload(self._payload_data(payload))
 
     def _on_engines_error(self, message: str) -> None:
-        """Ошибка /api/engines: выключенная фича — тумблер скрыт, иначе статус-зона."""
         if is_engines_disabled_error(message):
-            # 400 при enabled = false — ожидаемое состояние, не ошибка UI:
-            # ни тоста, ни строки в логе (без спама), чекбокс просто скрыт.
             self._show_engines_disabled()
             return
-        self._engines_sig = None
-        self._clear_engine_rows()
-        self._engines_toggle_host.setVisible(False)
+        self._show_engines_disabled("Статус недоступен", retry=True)
         self._show_status_message(str(message), "error")
 
-    def _show_engines_disabled(self) -> None:
-        """Фича выключена: тумблер скрыт целиком, ничего лишнего не показываем."""
+    def _show_engines_disabled(self, reason: str = "Один общий движок", *, retry: bool = False) -> None:
+        """Отключаем только games: в этом режиме неизвестны отдельные экземпляры."""
         self._engines_sig = None
         self._engine_last_instances = {}
         self._engine_instance_names = []
+        self._engine_primary_name = None
         self._clear_engine_rows()
-        self._engines_toggle_host.setVisible(False)
+        self._add_unavailable_games(reason, retry=retry)
         self._clear_instance_chips()
 
     def _clear_engine_rows(self) -> None:
@@ -2301,14 +2404,15 @@ class OrchestratorPage(QtWidgets.QWidget):
         self._engine_rows = {}
 
     def _apply_engines_payload(self, data: Any) -> None:
-        """Применить агрегат {enabled, primary, instances} к блоку экземпляров."""
-        if not isinstance(data, dict):
-            return
-        instances = data.get("instances")
-        if not isinstance(instances, dict) or not instances:
+        """Различаем выключенный режим и недоступный статус."""
+        if isinstance(data, dict) and data.get("enabled") is False:
             self._show_engines_disabled()
             return
-        primary = str(data.get("primary") or "") or None
+        instances = data.get("instances") if isinstance(data, dict) else None
+        if not isinstance(instances, dict) or not instances:
+            self._show_engines_disabled("Статус недоступен", retry=True)
+            return
+        primary = str(data.get("primary") or DEFAULT_PRIMARY_INSTANCE)
         self._engine_primary_name = primary
         names = ordered_instance_names(list(instances), primary)
         self._engine_instance_names = names
@@ -2316,9 +2420,8 @@ class OrchestratorPage(QtWidgets.QWidget):
             str(name): dict(value) if isinstance(value, dict) else {}
             for name, value in instances.items()
         }
-        self._engines_toggle_host.setVisible(True)
         self._update_instance_chips(names, primary)
-        signature = self._engines_signature(self._engine_last_instances)
+        signature = (primary, self._engines_signature(self._engine_last_instances))
         if signature == self._engines_sig:
             return  # ничего не изменилось — виджеты не пересобираем
         self._engines_sig = signature
@@ -2333,7 +2436,7 @@ class OrchestratorPage(QtWidgets.QWidget):
             rows.append(
                 (
                     str(name),
-                    bool(data.get("enabled")),
+                    data.get("enabled"),
                     bool(data.get("running")),
                     data.get("pid"),
                     str(data.get("last_error") or ""),
@@ -2342,9 +2445,18 @@ class OrchestratorPage(QtWidgets.QWidget):
         return tuple(rows)
 
     def _render_engine_rows(self, instances: dict[str, Any], primary: str | None) -> None:
-        """Пересобрать строки: не-primary экземпляры по алфавиту (primary без строки)."""
+        """Игровой фильтр всегда первый; после него прочие не-primary экземпляры."""
         self._clear_engine_rows()
+        games = instances.get("games")
+        if "games" not in instances or primary == "games":
+            self._add_unavailable_games("Нет отдельного игрового движка")
+        elif not isinstance(games, dict) or not isinstance(games.get("enabled"), bool):
+            self._add_unavailable_games("Статус недоступен", retry=True)
+        else:
+            self._engines_rows_box.addWidget(self._make_engine_row("games", games, primary))
         for name in ordered_instance_names(list(instances), primary):
+            if name == "games":
+                continue
             row = self._make_engine_row(str(name), instances.get(name), primary)
             if row is not None:
                 self._engines_rows_box.addWidget(row)

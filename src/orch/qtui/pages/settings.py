@@ -278,8 +278,7 @@ class _SettingsPage(QWidget):
         self._import_zg_btn.clicked.connect(lambda: self._import_from_zg())
         self._restart_btn.clicked.connect(lambda: self._restart_engine())
 
-        # Первичная загрузка (паритет loadSettingsPage = loadSettings +
-        # loadProbesPriors + checkMirror): три независимых чтения через call_service.
+        # Независимые чтения через call_service (паритет loadSettingsPage).
         self._load_settings()
         self._load_probes_config()
         self._load_priors()

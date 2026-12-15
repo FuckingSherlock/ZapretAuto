@@ -1,7 +1,7 @@
 {
   "name": "zapretauto-shell",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Electron-оболочка ZapretAuto: окно + трей, грузит веб-UI демона по HTTP",
   "author": {
     "name": "Warlock"

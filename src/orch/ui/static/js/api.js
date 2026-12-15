@@ -158,6 +158,11 @@ export const getSettings = () => api("/api/settings", { timeoutMs: 15000 });
 export const putSettings = (patch) =>
   api("/api/settings", { method: "PUT", body: patch });
 
+/** Отдельно от настроек проб: сохранённый выбор и необходимость рестарта движка. */
+export const getPassFirst = () => api("/api/pass-first", { timeoutMs: 15000 });
+export const putPassFirst = (enabled) =>
+  api("/api/pass-first", { method: "PUT", body: { enabled }, timeoutMs: 15000 });
+
 /* ---------------- Пробы (docs/probes-and-priors.md §5) ---------------- */
 
 export const probesStatus = () => api("/api/probes/status", { timeoutMs: 15000 });

@@ -32,7 +32,7 @@ from orch.core.runtime_config import (
     build_probe_exclusion_raw_filter,
 )
 from orch.core.strategy_numbering import renumber_circular_strategies
-from orch.core import learning_order, learning_order_lua, live_rtt
+from orch.core import learning_order, learning_order_lua, live_rtt, pass_first
 from orch.core import priors as core_priors
 from orch.core import direct as core_direct
 from orch.core import lua_priors as core_lua_priors
@@ -323,6 +323,10 @@ class OrchestraRunner:
         # ``instance`` — orch.core.engine_instances.EngineInstanceSpec; аннотация
         # не строкой, а без типа, чтобы core-модули не сцеплялись на импорте.
         self.instance = instance
+        # Snapshot of the profile actually prepared for this engine, not the
+        # interactive selection saved for the next (explicit) start.
+        self.pass_first_enabled = False
+        self.pass_first_supported: bool | None = None
         self.instance_name = str(getattr(instance, "name", "") or "")
         # Python-сторона обучения выключается у инстансов без learning
         # (у «games»): LOCK/UNLOCK/история не пишутся в общий settings.sqlite3,
@@ -1464,6 +1468,7 @@ class OrchestraRunner:
         recorder.layouts = getattr(self, "_active_learning_layouts", {}) or {}
         rtt = vars(self).get("_live_rtt")
         history_save_counter = 0
+        pass_reports: dict[str, float] = {}
         log_line_counter = 0  # Счётчик строк для периодической проверки размера файла
         # Событие этого запуска: следующий start() создаст новое, и поток
         # прошлого запуска не сможет взвести чужое.
@@ -1502,6 +1507,21 @@ class OrchestraRunner:
                             continue
 
                         timestamp = datetime.now().strftime("%H:%M:%S")
+
+                        if line.startswith(pass_first.LOG_PREFIX):
+                            # Closed event vocabulary only. Do not feed diagnostics
+                            # into learning/Direct or forward arbitrary engine text.
+                            token = line[len(pass_first.LOG_PREFIX):]
+                            message = pass_first.STATUS_TEXT.get(token)
+                            if self.pass_first_enabled and message:
+                                now = time.monotonic()
+                                last = pass_reports.get(token)
+                                if last is None or now - last >= pass_first.REPORT_INTERVAL_SEC:
+                                    pass_reports[token] = now
+                                    self._emit(f"[{timestamp}] [Pass First] {message}")
+                                    if log_file:
+                                        log_file.write(f"{line}\n")
+                            continue
 
                         self._remember_output_line(line)
 
@@ -1846,16 +1866,10 @@ class OrchestraRunner:
                                 self.locked_manager.increment_history(host, strat, is_success=False)
                                 history_save_counter += 1
 
-                                # Protocol tag for clear identification
-                                if is_udp:
-                                    proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
-                                    port_str = ""
-                                elif proto == "http":
-                                    proto_tag = "[HTTP]"
-                                    port_str = ":80"
-                                else:
-                                    proto_tag = "[TLS]"
-                                    port_str = ":443"
+                                # Показываем явный тег и для DNS/MTPROTO, как у
+                                # ROTATE. На классификацию в обучении это не влияет.
+                                proto_tag = f"[{proto.upper()}]"
+                                port_str = {"http": ":80", "tls": ":443"}.get(proto, "")
                                 msg = f"[{timestamp}] {proto_tag} ✗ FAIL: {host}{port_str} strategy={strat} ({event.successes}/{event.total})"
                                 msg = self._attach_locked_use(msg, host, proto, strat)
                                 if self.output_callback:
@@ -1879,15 +1893,10 @@ class OrchestraRunner:
 
                         # === ROTATE ===
                         if event.event_type == EventType.ROTATE:
-                            host = event.hostname or parser.current_host
-                            proto = event.l7proto or "tls"
-                            # Protocol tag for rotate
-                            if is_udp:
-                                proto_tag = f"[{proto.upper()}]" if proto else "[UDP]"
-                            elif proto == "http":
-                                proto_tag = "[HTTP]"
-                            else:
-                                proto_tag = "[TLS]"
+                            # Только цель из этого пакета. Ни общий кэш хостов,
+                            # ни TLS по умолчанию не годятся для строк без тега.
+                            host = event.hostname or event.ip
+                            proto_tag = f"[{(event.l7proto or 'unknown').upper()}]"
                             msg = f"[{timestamp}] {proto_tag} 🔄 Strategy rotated to {event.strategy}"
                             if host:
                                 msg += f" ({host})"
@@ -2259,10 +2268,29 @@ class OrchestraRunner:
             strategy_perm=strategy_perm,
             exclude_ipset_args=exclude_ipset_args,
         )
+        # Inspect the final runtime, not the saved switch or the donor. An
+        # unsupported profile/instance must keep its original plan byte-for-byte.
+        requested = getattr(cfg, "pass_first_enabled", False) is True
+        if pass_first.GATE in runtime_content:
+            raise ValueError("Исходный профиль уже содержит Pass First; нужен штатный файл без этой вставки.")
+        try:
+            guarded = pass_first.guard_runtime(runtime_content)
+        except ValueError:
+            # Unknown or inherited layouts cannot safely host the optional gate.
+            guarded = runtime_content
+        supported = guarded != runtime_content
+        pass_first_on = requested and supported
+        if pass_first_on:
+            gate_path = pass_first.write_gate(self.runtime_config_path)
+            runtime_content = pass_first.with_gate_init(
+                guarded, self._learned_lua_config_arg(str(gate_path))
+            )
 
         os.makedirs(self.user_lua_path, exist_ok=True)
         with open(self.runtime_config_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(runtime_content)
+        self.pass_first_enabled = pass_first_on
+        self.pass_first_supported = supported
         return self.runtime_config_path
 
     def start(self) -> bool:
@@ -2439,6 +2467,14 @@ class OrchestraRunner:
             if self.output_callback:
                 self.output_callback(f"[INFO] Оркестратор запущен (PID: {self.running_process.pid})")
                 self.output_callback(f"[INFO] Лог сессии: {self.current_log_id}")
+                if self.pass_first_enabled:
+                    self._emit("[Pass First] Включён для двустороннего TCP с известным владельцем и целью. "
+                               "UDP и неподдерживаемые соединения обрабатываются штатно.")
+                elif self.pass_first_supported is False:
+                    self._emit("[Pass First] Нет подходящих двусторонних TCP-профилей. "
+                               "Используется штатная обработка.")
+                else:
+                    self._emit("[Pass First] Выключен. Используется штатная обработка.")
                 tls_count = len(self.locked_manager.locked_by_askey["tls"])
                 if tls_count:
                     self.output_callback(f"[INFO] Загружено {tls_count} TLS стратегий")

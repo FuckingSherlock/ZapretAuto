@@ -1,11 +1,10 @@
-"""Хирургическая правка ``[engines]`` в config.toml: комментарии и CRLF сохраняются.
+"""Хирургическая правка переключателей в config.toml: комментарии и CRLF сохраняются.
 
 Зачем отдельный модуль, а не ``tomli_w`` (как в
 ``OrchestraService._update_config_toml_section``): config.toml — файл
 пользователя, насыпанный комментариями-инструкциями, а пересборка файла из
 разобранного dict'а их теряет целиком. Здесь правка идёт построчно: меняется
-ровно значение ``enabled`` (у ``[engines]`` либо у нужного
-``[[engines.instances]]``), остальные байты файла остаются как были.
+ровно значение enabled в [pass_first], [engines] или [[engines.instances]], остальные байты файла остаются как были.
 
 Инварианты:
 
@@ -228,24 +227,28 @@ def _instance_block_text(
 
 def set_engines_enabled(text: str, enabled: bool) -> str:
     """Ставит ``[engines].enabled``; секция/ключ создаются, если их нет."""
+    return _set_table_enabled(text, _ENGINES_TABLE, enabled)
+
+
+def _set_table_enabled(text: str, table: str, enabled: bool) -> str:
     newline = _newline_of(text)
     lines = _split_lines(text)
     blocks = _table_blocks(lines)
-    engines_block = next(
-        ((start, end) for start, end, path in blocks if path == _ENGINES_TABLE), None
+    block = next(
+        ((start, end) for start, end, path in blocks if path == table), None
     )
-    if engines_block is None:
+    if block is None:
         if not lines:
-            lines = [f"[{_ENGINES_TABLE}]{newline}"]
+            lines = [f"[{table}]{newline}"]
         else:
             if not lines[-1].endswith("\n"):
                 lines[-1] += newline
             if _line_body(lines[-1])[0].strip():
                 lines.append(newline)
-            lines.append(f"[{_ENGINES_TABLE}]{newline}")
+            lines.append(f"[{table}]{newline}")
         lines.append(f"enabled = {_bool_text(enabled)}{newline}")
         return "".join(lines)
-    start, end = engines_block
+    start, end = block
     if _set_key_in_range(lines, start + 1, end, "enabled", _bool_text(enabled)):
         return "".join(lines)
     return "".join(
@@ -398,6 +401,41 @@ def write_config_text(path: Path, text: str, *, has_bom: bool = False) -> None:
         raise ConfigEditError(f"config.toml не записан: {exc}") from None
 
 
+def _parse_pass_first(text: str) -> dict[str, Any]:
+    try:
+        values = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigEditError(f"Некорректный config.toml: {exc}") from None
+    section = values.get("pass_first", {})
+    if not isinstance(section, dict) or type(section.get("enabled", False)) is not bool:
+        raise ConfigEditError("Ожидается логическое значение [pass_first].enabled")
+    return values
+
+
+def read_pass_first_enabled(path: Path) -> bool:
+    """Не выдавать отсутствие доступа или ошибку TOML за выключенный режим."""
+    text, _ = read_config_text(path)
+    return _parse_pass_first(text).get("pass_first", {}).get("enabled", False)
+
+
+def persist_pass_first_enabled(path: Path, enabled: bool) -> None:
+    """Разрешаем только изменение флага, не других значений TOML."""
+    if type(enabled) is not bool:
+        raise ConfigEditError("Ожидается логическое значение [pass_first].enabled")
+    text, has_bom = read_config_text(path)
+    expected = _parse_pass_first(text)
+    section = expected.setdefault("pass_first", {})
+    if section.get("enabled") is enabled:
+        return
+    section["enabled"] = enabled
+    updated = _set_table_enabled(text, "pass_first", enabled)
+    if not text.endswith("\n"):
+        updated = updated.rstrip("\r\n")
+    if _parse_pass_first(updated) != expected:
+        raise ConfigEditError("Не удалось изменить только [pass_first].enabled")
+    write_config_text(path, updated, has_bom=has_bom)
+
+
 def persist_instance_enabled(
     path: Path,
     name: str,
@@ -428,6 +466,8 @@ __all__ = [
     "AUTOWRITTEN_COMMENT",
     "ConfigEditError",
     "persist_instance_enabled",
+    "persist_pass_first_enabled",
+    "read_pass_first_enabled",
     "read_config_text",
     "set_engines_enabled",
     "set_instance_enabled",
