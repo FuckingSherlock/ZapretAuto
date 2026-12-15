@@ -46,6 +46,14 @@ def build_shell(skip_install: bool = False) -> int:
     if skip_install and not has_modules:
         print("--skip-install: node_modules нет, пробую собрать как есть", file=sys.stderr)
 
+    # Electron 45 no longer downloads its runtime during npm ci. Use the
+    # installer from the locked dependency, not an unpinned global npx command.
+    if not skip_install and not (SHELL_DIR / "node_modules/electron/dist/electron.exe").is_file():
+        rc = _run("node node_modules/electron/install.js", SHELL_DIR)
+        if rc != 0:
+            print(f"Electron installer exited with code {rc}", file=sys.stderr)
+            return 1
+
     rc = _run("npm run build", SHELL_DIR)
     if rc != 0:
         print(f"npm run build завершился с кодом {rc}", file=sys.stderr)
